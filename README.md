@@ -1,596 +1,671 @@
 # Myelination pipeline
 
-`Myelination.py` is the whole myelin wrap-scoring pipeline in one file. It takes Leica `.lif` confocal files and:
+## What this program is for
 
-- splits them into per-channel PNG z-slices
-- finds the micropillars and fits the pillar lattice
-- cuts one image crop per pillar so you can label how far the MBP wraps it
-- trains (or keeps training) an image classifier on those labels
-- scores every pillar in every series with the trained model
-- counts nuclei with StarDist in Fiji
+In the lab, brain cells called **oligodendrocytes** are grown on a plate covered in thousands of tiny vertical posts, called **micropillars**. The pillars act like fake nerve fibres. The cells wrap a fatty coating called **myelin** around them, just as they would around real nerve fibres. The myelin is stained with a fluorescent marker for **MBP** (myelin basic protein), so it glows under the microscope.
 
-Everything runs from one settings window, or from the command line with saved settings.
+The question we want answered is: **how well is each pillar wrapped?** Doing that by eye for thousands of pillars is slow and subjective, so this program does it automatically.
+
+`Myelination.py` is a single Python file that does the whole job. Starting from the microscope's own files, it:
+
+1. **Unpacks the microscope files** into ordinary image files, one per layer and per colour channel.
+2. **Finds every pillar** in the images and works out the regular grid they sit on.
+3. **Cuts out a small picture of each pillar**, so a person can mark how well it is wrapped.
+4. **Teaches a computer model** to give the same marks a person would (this is the machine-learning part).
+5. **Uses the model to mark every pillar** in every image and counts the results.
+6. **Counts cell nuclei** (the cell centres) using a separate tool called StarDist, which runs inside the image program Fiji.
+
+You control everything from one settings window, so you don't need to edit any code. It can also run from the command line using settings you saved earlier.
 
 ---
 
 ## Contents
 
-1. [Requirements](#1-requirements)
-2. [Starting the program](#2-starting-the-program)
-3. [How the pipeline fits together](#3-how-the-pipeline-fits-together)
-4. [Folder layout and file naming](#4-folder-layout-and-file-naming)
-5. [The settings window](#5-the-settings-window)
-   - [Bottom bar buttons](#51-bottom-bar-buttons)
-   - [Run tab](#52-run-tab)
-   - [Paths tab](#53-paths-tab)
-   - [Pillar detection tab](#54-pillar-detection-tab)
-   - [Sites & crops tab](#55-sites--crops-tab)
-   - [Training tab](#56-training-tab)
-   - [Scoring tab](#57-scoring-tab)
-   - [Nuclei tab](#58-nuclei-tab)
-6. [Stage by stage](#6-stage-by-stage)
-   - [A. LIF extraction](#a-lif-extraction)
-   - [0. Pillar detection](#0-pillar-detection)
-   - [1. Crops](#1-crops)
-   - [2. Labelling window](#2-labelling-window)
-   - [3. Training (fresh)](#3-training-fresh)
-   - [3B. Continue training](#3b-continue-training)
+1. [Before you start: a few key ideas](#1-before-you-start-a-few-key-ideas)
+2. [What you need to install](#2-what-you-need-to-install)
+3. [Starting the program](#3-starting-the-program)
+4. [How the steps fit together](#4-how-the-steps-fit-together)
+5. [Where files go and how they are named](#5-where-files-go-and-how-they-are-named)
+6. [The settings window](#6-the-settings-window)
+   - [Buttons along the bottom](#61-buttons-along-the-bottom)
+   - [Run tab](#62-run-tab)
+   - [Paths tab](#63-paths-tab)
+   - [Pillar detection tab](#64-pillar-detection-tab)
+   - [Sites & crops tab](#65-sites--crops-tab)
+   - [Training tab](#66-training-tab)
+   - [Scoring tab](#67-scoring-tab)
+   - [Nuclei tab](#68-nuclei-tab)
+7. [Each step explained](#7-each-step-explained)
+   - [A. Unpacking the LIF files](#a-unpacking-the-lif-files)
+   - [0. Finding the pillars](#0-finding-the-pillars)
+   - [1. Cutting out crops](#1-cutting-out-crops)
+   - [2. The labelling window](#2-the-labelling-window)
+   - [3. Training a model from scratch](#3-training-a-model-from-scratch)
+   - [3B. Continuing to train an existing model](#3b-continuing-to-train-an-existing-model)
    - [4. Scoring](#4-scoring)
-   - [N. Nuclei count](#n-nuclei-count)
-7. [Checks before a run](#7-checks-before-a-run)
-8. [Command line](#8-command-line)
-9. [Output reference](#9-output-reference)
-10. [Typical workflows](#10-typical-workflows)
-11. [Troubleshooting](#11-troubleshooting)
-12. [Running it as an application](#12-running-it-as-an-application)
+   - [N. Counting nuclei](#n-counting-nuclei)
+8. [Checks before a run](#8-checks-before-a-run)
+9. [Running from the command line](#9-running-from-the-command-line)
+10. [Every output file](#10-every-output-file)
+11. [Common jobs, step by step](#11-common-jobs-step-by-step)
+12. [When something goes wrong](#12-when-something-goes-wrong)
+13. [Turning it into a double-click app](#13-turning-it-into-a-double-click-app)
+14. [Glossary](#14-glossary)
 
 ---
 
-## 1. Requirements
+## 1. Before you start: a few key ideas
 
-| What | Needed for | Install |
+You'll meet these words throughout. There is a fuller [glossary](#14-glossary) at the end.
+
+**Z-stack and slices.** A confocal microscope takes pictures at many depths, like slicing a loaf of bread from top to bottom. Each picture is a **slice**, and the whole pile is a **z-stack** ("z" is the up-and-down direction). A myelin wrap can be sharp on some slices and blurry on others, so the program looks at every slice.
+
+**Channels.** Each stain is imaged separately. There are three:
+
+- **pillar**: shows the pillars themselves
+- **mbp**: shows the myelin
+- **nuclei**: shows the cell centres
+
+**Series.** One field of view, meaning one place on the plate that the microscope imaged. A single `.lif` file usually holds many series.
+
+**The wrap score.** Every pillar gets one of four marks, called **classes**:
+
+| Class | Name | Meaning |
 |---|---|---|
-| Python 3.9 or newer | everything | – |
-| numpy, Pillow, scipy, scikit-image | everything | `pip install numpy pillow scipy scikit-image` |
-| tkinter | the settings window, the LIF channel dialog, the labelling window | comes with the standard Windows/macOS Python installers |
-| readlif | A. LIF extraction | `pip install readlif` |
-| torch, transformers, accelerate | 3 / 3B training, 4 scoring | `pip install torch transformers accelerate` (install the CUDA build of torch to use a GPU) |
-| Fiji, with the **StarDist** and **CSBDeep** update sites enabled | N. nuclei count | In Fiji: *Help › Update… › Manage update sites*, tick both, apply, restart Fiji |
+| 0 | none | not wrapped at all |
+| 1 | partial_lt50 | wrapped, but less than half way round |
+| 2 | mostly | at least half way round, with a gap still visible |
+| 3 | full | a complete ring |
 
-The heavy packages are imported only by the stages that use them. So you can, for example, run pillar detection without torch installed.
+The classes are in order: 3 is better than 2, which is better than 1. That matters later, because mistaking a 3 for a 0 is a much worse error than mistaking a 3 for a 2.
+
+**Lattice and pitch.** The pillars sit on a regular grid, like the holes in a pegboard. The program calls this grid the **lattice**. The distance from one pillar to the next is the **pitch**, measured in pixels. Knowing the grid lets the program guess where a pillar *should* be, even when it can't see it clearly.
+
+**Site.** A place on the grid where a pillar is, or should be. There are three kinds:
+
+- **detected**: a pillar was actually seen there
+- **inferred**: nothing was seen, but the grid says a pillar belongs there, so it is filled in
+- **off-lattice**: something pillar-shaped was seen *between* grid points (usually dirt or a mistake)
+
+**Crop.** A small square picture cut out around one pillar. These are what you label and what the model looks at.
+
+**Model, training and labels.** The "model" is a computer program that learns from examples, like a student learning from a marked answer sheet. You show it crops you have already marked (your **labels**), and it adjusts itself until its marks match yours. That process is **training**. Once trained, the model can mark new crops on its own, which is **scoring**.
 
 ---
 
-## 2. Starting the program
+## 2. What you need to install
+
+| What | Needed for | How to install |
+|---|---|---|
+| Python 3.9 or newer | everything | from python.org |
+| numpy, Pillow, scipy, scikit-image (standard maths and image libraries) | everything | `pip install numpy pillow scipy scikit-image` |
+| tkinter (Python's built-in window toolkit) | the settings window, the channel dialog, the labelling window | comes with the normal Windows and macOS Python installers |
+| readlif (reads Leica microscope files) | step A, unpacking the LIF files | `pip install readlif` |
+| torch, transformers, accelerate (the machine-learning libraries) | steps 3 and 3B (training) and step 4 (scoring) | `pip install torch transformers accelerate`. To use a graphics card (GPU), install the GPU ("CUDA") version of torch; see the note below. |
+| Fiji, with the **StarDist** and **CSBDeep** add-ons switched on | step N, counting nuclei | In Fiji: *Help › Update… › Manage update sites*, tick both, press Apply, then restart Fiji |
+
+**You don't need everything to use part of the program.** The big libraries are only loaded by the steps that need them. For example, you can find pillars without installing torch at all.
+
+**About GPUs.** Training and scoring are much faster on an NVIDIA graphics card (GPU). A plain `pip install torch` on Windows often installs a version that *cannot* use the GPU, so the program quietly runs on the slower main processor (CPU) instead. The [app builder](#13-turning-it-into-a-double-click-app) asks which version you want and sorts this out for you.
+
+---
+
+## 3. Starting the program
+
+Open a terminal in the folder that holds `Myelination.py` and type:
 
 ```
 python Myelination.py
 ```
 
-This opens the **settings window**. Choose what to run, then press **Run**. The window closes and progress prints in the console. When the run ends, the console waits for Enter before closing.
+This opens the **settings window**. Choose what you want to do, then press **Run**. The window closes and progress messages appear in the terminal (the "console"). When the run finishes, the console waits for you to press Enter before closing, so you can read the messages.
 
-Settings are kept in **`wrap_pipeline_settings.json`**, next to the script (or next to `Myelination.exe` in the [packaged app](#12-running-it-as-an-application)). They are saved whenever you press **Run** or **Save settings**, and loaded the next time you start. Settings missing from that file take their default values. Unknown entries are ignored.
+**Your settings are remembered.** They are saved in a file called **`wrap_pipeline_settings.json`**, next to the script (or next to `Myelination.exe` if you use the [app version](#13-turning-it-into-a-double-click-app)). They are saved whenever you press **Run** or **Save settings**, and loaded again next time. Any setting missing from that file uses its default value, and anything in the file the program doesn't recognise is ignored.
 
-To run without the window, see [Command line](#8-command-line).
+To run without opening the window, see [Running from the command line](#9-running-from-the-command-line).
 
 ---
 
-## 3. How the pipeline fits together
+## 4. How the steps fit together
+
+The program is a chain of steps. Each step saves its results as files, and the next step reads those files.
 
 ```
- .lif files
+ .lif files (straight from the microscope)
      │
      ▼
- A  LIF extraction ──► Root/<lif>/<series>/{nuclei, mbp, pillar}/*.png  (+ calibration.json)
+ A  Unpack ──────► Root/<lif>/<series>/{nuclei, mbp, pillar}/*.png  (+ calibration.json)
      │
      ▼
- 0  Pillar detection ─► Results/pillar_detection/<lif>/<series>/<stack>_coords.json
+ 0  Find pillars ─► Results/pillar_detection/<lif>/<series>/<stack>_coords.json
      │
      ├── TRAIN mode ──► 1 Crops ─► 2 Label ─► 3 Train  or  3B Continue training ─► (4 Score)
      │
      ├── SCORE mode ──► 4 Score ─► Results/per_series_counts.csv, directory_summary.csv, …
      │
-     └── NEITHER   ──► (no myelin stages)
+     └── NEITHER   ──► (no myelin steps)
 
- N  Nuclei count (optional, any mode, always last) ─► Results/nuclei/nuclei_summary.csv
+ N  Count nuclei (optional, any mode, always last) ─► Results/nuclei/nuclei_summary.csv
 ```
 
-- Stages always run in the order above. Ticked stages run; unticked ones are skipped.
-- Because each stage reads the previous stage's files from disk, a run can **resume part-way**. For example, untick extraction and detection once they have been done, or untick cropping to go straight back into labelling.
-- If a stage fails, the run stops there. The console prints the reason and lists the stages that did not run.
-- The nuclei count always runs last, so a Fiji problem never blocks the myelin results.
+**Train mode** is for teaching a model: you cut crops, label them, and train. **Score mode** is for using a model you already have to mark new images. **Neither** skips the myelin steps entirely, which is handy if you only want to unpack files, find pillars or count nuclei.
+
+A few rules:
+
+- **Steps always run in the order shown.** Ticked steps run and unticked ones are skipped.
+- **You can pick up part-way.** Because every step saves its results to disk, you don't have to redo finished steps. For example, once the files are unpacked and the pillars found, untick those two steps next time. Or untick cropping to go straight back into labelling.
+- **If a step fails, the run stops there.** The console says why and lists the steps that didn't run.
+- **Nuclei counting always runs last**, so a problem with Fiji can never stop you getting the myelin results.
 
 ---
 
-## 4. Folder layout and file naming
+## 5. Where files go and how they are named
 
-### What the program expects under the Root folder
+### What the program expects inside the Root folder
 
-LIF extraction produces this layout. If you supply PNGs yourself, follow the same layout:
+The **Root folder** is the main folder for your images. Step A creates this layout automatically. If you make the PNG images some other way, copy the same layout:
 
 ```
 Root/
   <lif name>/
     <series name>/
-      calibration.json          (pixel size, written by LIF extraction)
+      calibration.json          (the size of one pixel in microns, written by step A)
       nuclei/  <series>_c0_cyan_z0_t0.png, …_z1_t0.png, …
       mbp/     <series>_c1_cyan_z1_t0.png, …
       pillar/  <series>_c2_yellow_z0_t0.png, …
 ```
 
-- **Folders are found by name, at any depth** under Root. Every folder named `pillar` (or your *Pillar folder name*) is used for detection. Every `mbp` folder is used for crops and scoring. Every `nuclei` folder is used for the nuclei count. Name matching ignores case.
-- **The series name** is the path of the folder that holds `pillar/`, `mbp/` and `nuclei/`, relative to Root. For example: `MyExperiment/Region 3`.
-- **Each slice filename must contain a z token**: `_z<number>` followed by `_` or `.`. Files without one are ignored, and the console reports how many.
-- **Removing the z token gives the stack id.** For example, `Region 3_c2_yellow_z7_t0.png` belongs to stack `Region 3_c2_yellow_t0`. One folder can hold several stacks, such as several timepoints.
-- **Pillar and MBP stacks are paired** by deleting the channel token `_c<N>_<colour>` from both stack ids. For example, `…_c2_yellow_t0` and `…_c1_cyan_t0` both become `…_t0`, so they pair. A pillar stack with no matching MBP stack is skipped, with a message.
+The rules the program follows:
+
+- **Folders are found by name, however deep they are** inside Root. Every folder called `pillar` (or whatever you set as *Pillar folder name*) is used to find pillars. Every `mbp` folder is used for crops and scoring. Every `nuclei` folder is used for counting nuclei. Upper and lower case don't matter.
+- **The series name** is the path from Root to the folder that holds `pillar/`, `mbp/` and `nuclei/`. For example: `MyExperiment/Region 3`.
+- **Every slice's filename must say which slice it is**, using `_z` followed by a number and then `_` or `.`. For example, `_z7_` means slice 7. Files without this are ignored, and the console tells you how many it skipped.
+- **Take out the slice number and you get the name of the stack.** For example, `Region 3_c2_yellow_z7_t0.png` belongs to the stack `Region 3_c2_yellow_t0`. One folder can hold several stacks, for example several timepoints (the `_t` part).
+- **Matching pillar and myelin images.** The pillar images and the myelin images of the same place need to be paired up. The program does this by also removing the channel part (`_c<number>_<colour>`) from both names. For example, `…_c2_yellow_t0` and `…_c1_cyan_t0` both become `…_t0`, so they belong together. A pillar stack with no matching myelin stack is skipped, with a message.
 
 ---
 
-## 5. The settings window
+## 6. The settings window
 
-The window has a **Run** tab, six settings tabs, and a bar of buttons along the bottom.
+The window has a **Run** tab, six tabs of settings, and a row of buttons along the bottom.
 
-### Kinds of field
+### Kinds of box in the window
 
-| Field | How it behaves |
+| Box | How it works |
 |---|---|
-| Text box with **…** button | A folder (or, on the Nuclei tab, a file). Type the path, or press **…** to browse. |
-| Tick box | On/off. |
-| Drop-down (fixed) | Pick one of the listed values. |
-| Drop-down (editable) | Pick from the list or type your own value (only *Backbone*). |
-| Short text box | A number or short text. A number field holding something else shows an **Invalid value** message when you press Run or Save, naming the field. |
+| Text box with a **…** button | A folder (or, on the Nuclei tab, a file). Type the path, or press **…** to browse for it. |
+| Tick box | On or off. |
+| Drop-down list (fixed) | Pick one of the options listed. |
+| Drop-down list (editable) | Pick from the list, or type your own (only used for *Backbone*). |
+| Short text box | A number or a short piece of text. If a number box holds something that isn't a number, you'll see an **Invalid value** message naming the box when you press Run or Save. |
 
-The grey text to the right of a field is a short hint.
+The grey text to the right of each box is a short reminder of what it does.
 
-### 5.1 Bottom bar buttons
+### 6.1 Buttons along the bottom
 
 | Button | What it does |
 |---|---|
-| **Reset to defaults** | Asks for confirmation, then puts every field on every tab, including the Run-tab ticks and the mode, back to its default. The LIF file list is kept. Nothing is saved until you press Save settings or Run. |
-| **Save settings** | Checks every field is a valid value, writes them to `wrap_pipeline_settings.json`, and confirms with a message. Does not run anything. |
-| **Run ▶** | Checks every field, then runs the [pre-run checks](#7-checks-before-a-run). **Errors** are listed and stop the run. **Warnings** are listed with *Run anyway?*. If you go ahead, the settings are saved, the window closes, and the pipeline runs in the console. |
-| **Quit** | Closes the window without saving or running. |
+| **Reset to defaults** | Asks you to confirm, then puts every box on every tab back to its starting value, including the ticks and the mode on the Run tab. Your list of LIF files is kept. Nothing is saved until you press Save settings or Run. |
+| **Save settings** | Checks every box holds a sensible value, saves everything to `wrap_pipeline_settings.json`, and shows a message to confirm. It doesn't run anything. |
+| **Run ▶** | Checks every box, then runs the [checks before a run](#8-checks-before-a-run). **Errors** are listed and stop the run. **Warnings** are listed and you're asked *Run anyway?*. If you go ahead, your settings are saved, the window closes, and the program runs in the console. |
+| **Quit** | Closes the window without saving or running anything. |
 
-### 5.2 Run tab
+### 6.2 Run tab
 
-This tab decides **what** runs. Each numbered tick box is one stage.
+This tab decides **which steps run**. Each numbered tick box is one step.
 
-#### Mode (radio buttons at the top)
+#### Mode (the round buttons at the top)
 
-| Option | Effect |
+| Option | What happens |
 |---|---|
-| **Train a model** | Enables the *Train* box below. The run does crops, labelling and training, whichever are ticked. |
-| **Score with a trained model** | Enables the *Score* box. The run scores every series with the model in the Model folder. |
-| **Neither (only the stages below)** | No myelin stages. Only A, 0 and N run, whichever are ticked. Use it for extraction-only, detection-only or nuclei-only runs. |
+| **Train a model** | Switches on the *Train* section below. The run does whichever of cropping, labelling and training you tick. |
+| **Score with a trained model** | Switches on the *Score* section. The run marks every series using the model in the Model folder. |
+| **Neither (only the stages below)** | No myelin steps. Only A, 0 and N run, whichever are ticked. Use this to only unpack files, only find pillars, or only count nuclei. |
 
-The box that doesn't match the mode is greyed out, and its ticks are ignored.
+The section that doesn't match the mode is greyed out, and its ticks are ignored.
 
-#### "Every mode" box
+#### "Every mode" section
 
 | Control | What it does |
 |---|---|
-| **A. Extract LIF files into the Root folder** | Runs [LIF extraction](#a-lif-extraction) on the files in the list below it. The list is greyed out when this is unticked. |
-| LIF file list | The `.lif` files to extract. Click to select; Ctrl- or Shift-click to select several. |
-| **Add .lif…** | Opens a file browser. The chosen files are added to the list, skipping any already in it, and box A is ticked automatically. |
+| **A. Extract LIF files into the Root folder** | Runs [step A](#a-unpacking-the-lif-files) on the files in the list below. The list is greyed out when this is unticked. |
+| LIF file list | The `.lif` files to unpack. Click to select one; hold Ctrl or Shift and click to select several. |
+| **Add .lif…** | Opens a file browser. The files you choose are added to the list (skipping any already there), and box A is ticked for you. |
 | **Remove** | Removes the selected files from the list. |
 | **Clear** | Empties the list. |
-| **0. Detect pillars (writes Results/pillar_detection)** | Runs [pillar detection](#0-pillar-detection) on every pillar folder under Root. |
-| **N. Count nuclei: MIP of every nuclei stack, then StarDist in Fiji** | Runs the [nuclei count](#n-nuclei-count) as the last stage. Its settings are on the Nuclei tab. |
+| **0. Detect pillars (writes Results/pillar_detection)** | Runs [step 0](#0-finding-the-pillars) on every pillar folder in Root. |
+| **N. Count nuclei: MIP of every nuclei stack, then StarDist in Fiji** | Runs [nuclei counting](#n-counting-nuclei) as the very last step. Its settings are on the Nuclei tab. |
 
-#### "Train" box (Train mode only)
+#### "Train" section (Train mode only)
 
 | Control | What it does |
 |---|---|
-| **1. Make crops for labelling** | Runs [Crops](#1-crops): writes labelling crops plus `manifest.csv` into the Crops folder. |
-| ↳ **every site (sample still sets the order)** | Crop every pillar site, not just the sample of *Sites sampled per series*. The sample is still listed first in the manifest, so it is labelled first. |
-| ↳ **every z-slice** | Crop every z-slice in the Z range, not *Slices per site* evenly spread slices. |
-| **2. Label crops (resumes at the first unlabelled crop)** | Opens the [labelling window](#2-labelling-window). Training (if ticked) starts after you close it. |
-| **3. Train:** | Runs training, of the kind chosen with the two radio buttons beside it: |
-| ↳ **fresh from the backbone** | [Training (fresh)](#3-training-fresh): starts from the pretrained *Backbone* (Training tab) and saves to the Model folder. |
-| ↳ **continue from the parent model (Paths tab)** | [Continue training](#3b-continue-training): starts from the *Parent model* and saves to the Model folder. |
-| **4. Then score every series with the new model** | After training, runs [Scoring](#4-scoring) with the model just saved. Skipped when *Continue: evaluate only* is ticked, since no new model is saved then. |
+| **1. Make crops for labelling** | Runs [step 1](#1-cutting-out-crops): cuts out pillar pictures and writes a list of them, `manifest.csv`, into the Crops folder. |
+| ↳ **every site (sample still sets the order)** | Cut out every pillar, not just a sample of *Sites sampled per series*. The sample still comes first in the list, so you label those first. |
+| ↳ **every z-slice** | Use every slice in the Z range, instead of *Slices per site* slices spread evenly through the stack. |
+| **2. Label crops (resumes at the first unlabelled crop)** | Opens the [labelling window](#2-the-labelling-window). If training is ticked, it starts once you close this window. |
+| **3. Train:** | Trains a model. Choose the kind with the two round buttons beside it: |
+| ↳ **fresh from the backbone** | [Train from scratch](#3-training-a-model-from-scratch): starts from a general-purpose image model (the *Backbone*, on the Training tab) and saves the result to the Model folder. |
+| ↳ **continue from the parent model (Paths tab)** | [Keep training an existing model](#3b-continuing-to-train-an-existing-model): starts from the *Parent model* and saves to the Model folder. |
+| **4. Then score every series with the new model** | After training, runs [scoring](#4-scoring) with the model just saved. Skipped if *Continue: evaluate only* is ticked, because then no new model is saved. |
 
-#### "Score" box (Score mode only)
+#### "Score" section (Score mode only)
 
-There are no controls in this box; it just confirms that stage 4 will score every series under Root with the model in the Model folder. The scoring options are on the Scoring tab.
+There are no controls here. It just confirms that step 4 will mark every series in Root using the model in the Model folder. The scoring options are on the Scoring tab.
 
-The grey line at the bottom of the tab gives the name of the settings file and reminds you that progress shows in the console.
+The grey line at the bottom of the tab gives the name of the settings file and reminds you that progress appears in the console.
 
-### 5.3 Paths tab
+### 6.3 Paths tab
 
-| Field | Default | What it is |
+This tab tells the program where your folders are.
+
+| Box | Default | What it is |
 |---|---|---|
-| **Root folder** | `G:\Training Datasets\Pup` | Where LIF extraction writes. Detection, crops, scoring and the nuclei count read from here. |
-| **Results folder** | `G:\Training Datasets\Pup\Results` | Pillar-detection output, scoring CSVs and QC images, and nuclei results. |
-| **Crops folder** | `G:\Training Datasets\Pup\Crops` | Train mode: crops, `manifest.csv`, `labels.csv`, `preproc.json`. For continue training this is the **new** crop set. |
-| **Model folder** | `G:\Training Datasets\Modelv4D` | Train mode: where the new model is **saved** (anything there is overwritten). Score mode: the model that is **used**. |
-| **Parent model** | empty | Continue training only: the trained model to start from. It must differ from the Model folder. |
-| **Old crops (replay)** | empty | Continue training only, optional: the crop set (with its `labels.csv`) that the parent model was trained on. It is mixed back in so the model doesn't forget it. |
-| **Put Crops and Results inside Root** (button) | – | Sets Crops to `<Root>\Crops` and Results to `<Root>\Results`. Asks for Root first if it is empty. |
+| **Root folder** | `G:\Training Datasets\Pup` | Where unpacked images go. Finding pillars, cropping, scoring and counting nuclei all read from here. |
+| **Results folder** | `G:\Training Datasets\Pup\Results` | Where pillar-finding results, scoring spreadsheets, check images and nuclei counts go. |
+| **Crops folder** | `G:\Training Datasets\Pup\Crops` | Train mode: the cut-out pictures, `manifest.csv`, your labels (`labels.csv`) and `preproc.json`. When continuing training, this is the **new** batch of crops. |
+| **Model folder** | `G:\Training Datasets\Modelv4D` | Train mode: where the new model is **saved** (anything already there is overwritten). Score mode: the model that is **used**. |
+| **Parent model** | empty | Continue training only: the already-trained model to start from. It must be a different folder from the Model folder. |
+| **Old crops (replay)** | empty | Continue training only, optional: the crops (with their `labels.csv`) that the parent model was originally trained on. Mixing them back in stops the model forgetting what it learned before. |
+| **Put Crops and Results inside Root** (button) | – | Sets Crops to `<Root>\Crops` and Results to `<Root>\Results`. Asks you for Root first if it's empty. |
 
-### 5.4 Pillar detection tab
+### 6.4 Pillar detection tab
 
-These settings control [stage 0](#0-pillar-detection). Distances are in pixels of the pillar images.
+These settings control [step 0, finding the pillars](#0-finding-the-pillars). Sizes are in pixels of the pillar images. You usually only need to change these if you image at a different magnification or the pillars aren't being found well.
 
-| Field | Default | What it does |
+| Box | Default | What it does |
 |---|---|---|
-| **Pillar folder name** | `pillar` | The folder name that holds pillar-channel slices. |
-| **MBP folder name** | `mbp` | The folder name that holds MBP-channel slices (read by crops and scoring). |
-| **Min pillar diameter (px)** | 35 | Smallest blob counted as a pillar (diameter of a circle of equal area). Also the radius used to merge detections of the same pillar across slices. |
-| **Max pillar diameter (px)** | 50 | Largest blob counted as a pillar. |
-| **Max eccentricity** | 0.5 | How elongated a blob may be: 0 is a perfect circle, values near 1 are line-like. Blobs above this are rejected. |
-| **Background percentile** | 50 | In the normalised stack, this percentile of each slice becomes 0. |
-| **Bright reference percentile** | 99.9 | This percentile becomes 1. |
-| **Min normalisation scale** | 1.0 | Floor on the reference-minus-background gap, so near-empty slices aren't blown up. The normalised stack is used for the inferred-site evidence vote, the QC overlay and the focus stack. Blob finding uses Otsu thresholding on each slice instead. |
-| **Debris seed percentile** | 99.0 | Pixels above this percentile seed a search for very bright debris (cells, dust). |
-| **Debris min area (frame frac)** | 0.00005 | A connected bright region at least this fraction of the frame is treated as debris and excluded. 1.0 turns debris exclusion off. |
-| **Debris dilation (px)** | 15 | Grows each debris region by this much to cover its halo. |
-| **Usable slice fraction** | 0.3 | A slice is used only if it finds at least this fraction × the pillar count of the best slice… |
-| **Usable slice min blobs** | 5 | …and at least this many pillars. Noisy slices (top/bottom of the stack) fall out this way. If no slice passes, all are used. |
-| **Inferred-site vote threshold** | 0.3 | For each grid site the detector missed: a slice "votes" for it if its mean normalised intensity around the site is above this. |
-| **Inferred-site min vote fraction** | 0.25 | An inferred site has local evidence if at least this fraction of usable slices vote for it. This sets only the `has_local_evidence` flag in `coords.json` (and a smaller circle in the QC overlay); inferred sites are kept either way. |
-| **Off-lattice residual (x pitch)** | 0.35 | A detection further than this × the pitch from its nearest lattice node is "off-lattice". The same distance sets the lattice-fit inliers and the radius of the evidence vote. |
-| **Edge sites: max fraction cut off** | 0.5 | A grid site whose pillar disc is cut off by the image edge by more than this fraction is dropped. Sites cut less than this are kept and marked `clipped`. |
-| **Grid extent** | `detections` | `detections`: fill the grid only over the rows and columns where pillars were found. `image`: fill the whole frame. |
-| **Grid padding (cells)** | 0 | Extra rows and columns added around the detections (*detections* mode). |
-| **Extend grid to clipped edges** | on | In *detections* mode, keep adding edge rows and columns while their pillars would be partly cut off by the frame. This reaches the image edge without adding sites in empty areas. |
-| **Keep off-lattice blobs as sites** | off | Keep off-lattice detections as extra sites (type `off_lattice`) rather than discarding them. |
-| **Lattice refine iterations** | 3 | Rounds of least-squares re-fitting of the lattice pitch and offset, on inliers only. |
-| **Max pitch drift per step** | 0.25 | A refinement round that changes the pitch by more than this fraction is rejected, and refinement stops. |
-| **Write QC overlay** | on | Write `<stack>_qc.png` (see [outputs](#0-pillar-detection)). |
-| **Write focus stack** | on | Write `<stack>_focus_stack.png`. |
+| **Pillar folder name** | `pillar` | The name of the folders holding pillar images. |
+| **MBP folder name** | `mbp` | The name of the folders holding myelin images (used by cropping and scoring). |
+| **Min pillar diameter (px)** | 35 | The smallest blob that counts as a pillar. Odd shapes are measured as the diameter of a circle with the same area. This is also the distance used to decide that blobs on different slices are the same pillar. |
+| **Max pillar diameter (px)** | 50 | The largest blob that counts as a pillar. Bigger blobs are usually two pillars merged together, or dirt. |
+| **Max eccentricity** | 0.5 | How stretched-out a blob may be. 0 is a perfect circle and values near 1 are long and thin. Blobs above this are rejected, because pillars are round. |
+| **Background percentile** | 50 | Used to even out brightness between slices. A *percentile* is a ranking: the 50th percentile is the middle brightness of the slice. That level is treated as "background" (zero). |
+| **Bright reference percentile** | 99.9 | The brightness that counts as "fully bright" (one). Only the brightest 0.1% of pixels are above it. |
+| **Min normalisation scale** | 1.0 | Stops very dim, nearly empty slices from being brightened too much. These evened-out images are used for the inferred-site vote, the check image and the focus stack. Finding the blobs themselves uses a different method (Otsu's threshold, explained in [step 0](#0-finding-the-pillars)). |
+| **Debris seed percentile** | 99.0 | Pixels brighter than this (the brightest 1%) are where the program starts looking for large bright debris, such as whole cells or dust. |
+| **Debris min area (frame frac)** | 0.00005 | A connected bright patch covering at least this fraction of the image is treated as debris and ignored. Set it to 1.0 to switch debris removal off. |
+| **Debris dilation (px)** | 15 | Grows each debris patch by this many pixels, to cover the glow around it. |
+| **Usable slice fraction** | 0.3 | A slice is only used if it finds at least this fraction of the pillars found on the best slice… |
+| **Usable slice min blobs** | 5 | …and at least this many pillars. This throws out blurry slices at the top and bottom of the stack. If no slice passes, all of them are used. |
+| **Inferred-site vote threshold** | 0.3 | For each grid site where no pillar was seen: a slice "votes" for that site if the area around it is brighter than this (on the evened-out scale). |
+| **Inferred-site min vote fraction** | 0.25 | If at least this fraction of the usable slices vote for an inferred site, it is marked as having "local evidence". This only sets the `has_local_evidence` flag in `coords.json` (and draws a smaller circle on the check image). Inferred sites are kept either way. |
+| **Off-lattice residual (x pitch)** | 0.35 | A blob further than this many pitches from the nearest grid point is called "off-lattice". The same distance is used when fitting the grid and for the size of the voting area. |
+| **Edge sites: max fraction cut off** | 0.5 | Pillars at the edge of the image are partly cut off. A site with more than this fraction of its pillar outside the image is dropped. One cut off by less is kept and marked `clipped`. |
+| **Grid extent** | `detections` | How far the grid is filled in. `detections`: only over the rows and columns where pillars were found. `image`: across the whole image. |
+| **Grid padding (cells)** | 0 | Extra rows and columns added around the found pillars (in *detections* mode). |
+| **Extend grid to clipped edges** | on | In *detections* mode, keeps adding rows and columns at the edges while their pillars would be partly cut off by the image border. This reaches the edge of the image without adding sites in empty parts of the plate. |
+| **Keep off-lattice blobs as sites** | off | Keep off-lattice blobs as extra sites (of type `off_lattice`) instead of throwing them away. |
+| **Lattice refine iterations** | 3 | How many rounds of fine-tuning the grid gets. Each round re-fits the grid spacing and position using only the pillars that sit close to it. |
+| **Max pitch drift per step** | 0.25 | A fine-tuning round that changes the grid spacing by more than this fraction (25%) is rejected and fine-tuning stops, as such a big jump means something went wrong. |
+| **Write QC overlay** | on | Save a check image, `<stack>_qc.png` ("QC" means quality control). See the [outputs of step 0](#0-finding-the-pillars). |
+| **Write focus stack** | on | Save `<stack>_focus_stack.png`. |
 
-*Pillar radius (x pitch)* on the Sites & crops tab also affects detection, because it sets the disc size used for edge clipping and the grid mask.
+*Pillar radius (x pitch)* on the Sites & crops tab also affects this step, because it sets the size of the circle used for edge clipping and the grid mask.
 
-### 5.5 Sites & crops tab
+### 6.5 Sites & crops tab
 
-These settings control which sites are used and how each crop is cut. Crops and scoring both use them.
+These settings decide which sites are used and how each crop is cut out. Both cropping and scoring use them.
 
-| Field | Default | What it does |
+| Box | Default | What it does |
 |---|---|---|
-| **Include inferred sites** | on | Use grid sites the detector missed but the lattice filled in. |
-| **Include off-lattice sites** | on | Use off-lattice sites. These exist only if *Keep off-lattice blobs as sites* was on during detection. |
-| **Headline denominator** | `all` | Which sites the headline scoring counts and percentages cover: `all` sites, or only `detected` ones. Both count sets are always written. |
-| **Crop size (pitches)** | 2.5 | Side of the square crop window, in multiples of the lattice pitch. |
-| **Model input size (px)** | 224 | Crops are resized to this square size. It must suit the backbone. |
-| **Pillar radius (x pitch)** | 0.15 | Radius of the pillar discs drawn into each crop (and used in detection), × pitch. |
-| **Slide window in at edges** | on | Near the image border the crop window slides inward so it stays full-sized, rather than being cut short. |
-| **Z smoothing (+-N slices)** | 1 | Each MBP slice is averaged with up to N slices either side before cropping or scoring. 0 = raw slices. |
-| **Z range** | blank | Which slices to use, by the z number in the filename, inclusive: blank = all, or `lo:hi`, e.g. `5:45`. Note that MBP stacks lose their first and last slice at extraction. |
-| **Sites sampled per series** | 40 | Crops only: how many sites to crop per series. The sample is stratified by site type (detected / inferred / off-lattice). 0 = every site. |
-| **Slices per site** | 6 | Crops only: how many slices per site, spread evenly across the Z range so the ambiguous ends are included. 0 = every slice. |
-| **Sampling seed** | 0 | Random seed for the site sample, so the same settings give the same crops. |
+| **Include inferred sites** | on | Use grid sites where no pillar was seen but the grid says one belongs. |
+| **Include off-lattice sites** | on | Use off-lattice sites. These only exist if *Keep off-lattice blobs as sites* was on when pillars were found. |
+| **Headline denominator** | `all` | Which sites the main percentages are worked out over: `all` sites, or only `detected` ones. (The *denominator* is the bottom of the fraction.) Both sets of counts are always saved. |
+| **Crop size (pitches)** | 2.5 | The width of each square crop, measured in pitches. At 2.5, each crop shows the target pillar plus parts of its neighbours. |
+| **Model input size (px)** | 224 | Every crop is resized to this many pixels square. It must suit the backbone; 224 is standard. |
+| **Pillar radius (x pitch)** | 0.15 | The size of the pillar circles drawn into each crop (and used when finding pillars), as a fraction of the pitch. |
+| **Slide window in at edges** | on | Near the image border, the crop window slides inward so it stays full-sized, rather than being cut short. The pillar being scored is then off-centre, which is fine because it is marked. |
+| **Z smoothing (+-N slices)** | 1 | Before cropping or scoring, each myelin slice is averaged with up to this many slices above and below it. This reduces graininess (noise). 0 = use each slice as it is. |
+| **Z range** | blank | Which slices to use, by the slice number in the filename, inclusive. Blank = all, or `lo:hi`, e.g. `5:45`. Note that myelin stacks lose their first and last slice when unpacked. |
+| **Sites sampled per series** | 40 | Cropping only: how many sites to cut out per series. The sample is chosen fairly across the three site types (detected / inferred / off-lattice). 0 = every site. |
+| **Slices per site** | 6 | Cropping only: how many slices per site, spread evenly through the Z range so the blurry, harder-to-judge top and bottom are included too. 0 = every slice. |
+| **Sampling seed** | 0 | The starting number for the random sample. The same seed with the same settings always gives the same crops, so results can be repeated. |
 
-**Crop geometry travels with the model.** *Crop size*, *Model input size*, *Pillar radius*, *Slide window in at edges* and *Z smoothing* are saved in `preproc.json` with the crops, and copied into the model folder at training. **Scoring uses the model's values, not this tab's**, so a model is always scored with the geometry it was trained on. This tab's values are used only if the model has no `preproc.json`, and the console warns when that happens.
+**The model remembers how its crops were cut.** *Crop size*, *Model input size*, *Pillar radius*, *Slide window in at edges* and *Z smoothing* are saved in a small file, `preproc.json`, next to the crops, and copied into the model folder when it is trained. **Scoring uses the model's saved values, not this tab's.** That way a model always sees images cut exactly the way it was trained on. This tab's values are only used if the model has no `preproc.json`, and the console warns you when that happens.
 
-### 5.6 Training tab
+### 6.6 Training tab
 
-| Field | Default | What it does |
+These settings control how the model learns. The defaults are sensible starting points.
+
+| Box | Default | What it does |
 |---|---|---|
-| **Backbone** | `google/vit-base-patch16-224-in21k` | The pretrained image model fresh training starts from. The list offers ViT-base, ConvNeXt-tiny, ResNet-18 and DINOv2-small; you can type any Hugging Face image-classification model id. Downloaded on first use. |
-| **Epochs** | 8 | Passes over the training crops (fresh training). |
-| **Batch size** | 16 | Crops per training step (both kinds of training). Lower it if you run out of GPU memory. |
-| **Learning rate** | 3e-5 | Fresh training. |
-| **Hold-out fraction** | 0.2 | Fraction of groups held out for evaluation. |
-| **Split by** | `series` | What a group is. `series`: whole series go to train or eval, which tests on unseen fields of view (recommended). `site_id`: split by pillar. If only one series is labelled, the split falls back to `site_id`, with a warning that eval scores will look better than they are. |
-| **Class-weighted loss** | on | Weight the loss by inverse class frequency, so rare classes aren't ignored. |
-| **Training seed** | 42 | Seed for the split, augmentation and training. |
-| **Continue: epochs** | 3 | Epochs for continue training. |
-| **Continue: learning rate** | 1e-5 | Learning rate for continue training, deliberately lower than for a fresh fit. |
-| **Continue: freeze first N blocks** | 0 | Freeze the embeddings and the first N transformer blocks, so only later blocks change. It reduces forgetting. Works on ViT-style backbones; others print a note and skip it. |
-| **Continue: early stopping** | on | Stop when the eval score hasn't improved for 2 epochs. |
-| **Continue: evaluate only** | off | Score the parent model on the new (and old) crop sets and stop, without training or saving anything. Use it to see whether retraining is needed at all. |
-| **Continue: allow crop-geometry mismatch** | off | Continue even if a crop set was cut with different geometry from the parent model. Normally this stops the run. |
+| **Backbone** | `google/vit-base-patch16-224-in21k` | The ready-made image model that training starts from. It has already learned general things about pictures (edges, shapes, textures) from millions of everyday photos. We only teach it the last step: telling the four wrap classes apart. The default is a "Vision Transformer" (ViT). The list also offers ConvNeXt-tiny, ResNet-18 and DINOv2-small, and you can type the name of any image model from the Hugging Face website. It is downloaded the first time you use it. |
+| **Epochs** | 8 | How many times training goes through all your labelled crops (fresh training). |
+| **Batch size** | 16 | How many crops the model looks at in one go (both kinds of training). Lower it if you get an "out of memory" error on the GPU. |
+| **Learning rate** | 3e-5 | How big a step the model takes each time it corrects itself (fresh training). Too big and it overshoots; too small and it learns slowly. 3e-5 means 0.00003. |
+| **Hold-out fraction** | 0.2 | The fraction of your labelled data kept aside as a test (20%). The model never trains on it, so it shows how well the model copes with images it hasn't seen. |
+| **Split by** | `series` | What gets kept aside together. `series` (recommended): whole fields of view go into either the training set or the test set, so the test uses places the model has never seen. `site_id`: individual pillars are split up instead. If you have labelled only one series, it falls back to `site_id`, with a warning that the test scores will look better than they really are. |
+| **Class-weighted loss** | on | If one class is rare (say, few half-wrapped pillars), the model could ignore it and still score well overall. This makes mistakes on rare classes count for more. |
+| **Training seed** | 42 | The starting number for the random parts of training, so a run can be repeated exactly. |
+| **Continue: epochs** | 3 | Epochs when continuing to train an existing model. |
+| **Continue: learning rate** | 1e-5 | Learning rate when continuing training. It is deliberately smaller than for fresh training, so the model adjusts gently rather than overwriting what it already knows. |
+| **Continue: freeze first N blocks** | 0 | Locks the first N layers of the model so only the later ones change. This also helps stop it forgetting. It works on ViT-style backbones; others print a note and skip it. |
+| **Continue: early stopping** | on | Stops training if the test score hasn't improved for 2 epochs in a row. |
+| **Continue: evaluate only** | off | Tests the parent model on the new (and old) crops and stops, without training or saving anything. Use it to see whether retraining is needed at all. |
+| **Continue: allow crop-geometry mismatch** | off | Carry on even if some crops were cut with different settings from the parent model's. Normally this stops the run, because the model would be shown a different kind of picture. |
 
-### 5.7 Scoring tab
+### 6.7 Scoring tab
 
-| Field | Default | What it does |
+| Box | Default | What it does |
 |---|---|---|
-| **Aggregation rule** | `maxmip` | How a pillar's per-slice scores become one class (see the table below). It is used for the headline counts and the QC overlay. Every rule is still written to `per_pillar/*.csv`, and the other rules' counts go in `per_series_counts.csv`. |
-| **Inference batch size** | 32 | Crops scored at once. Lower it if you run out of memory. |
-| **Device** | `auto` | `auto` uses the GPU (CUDA) if available, otherwise the CPU. `cuda` or `cpu` forces it. Applies to training too. |
-| **Write QC overlays** | on | Write `qc/<series>.png`: the image with a coloured ring per pillar. |
-| **MIP pass** | on | After per-slice scoring, score one projected crop per pillar (see [MIP pass](#the-mip-pass)). |
-| **MIP projection** | `max` | `max`: brightest value at each pixel across the slices. `topk`: mean of the *k* brightest values, which is less sensitive to a single bright slice. |
-| **MIP top-k** | 2 | The *k* for `topk`. |
-| **MIP dulling** | `match` | How the projection's brightness is brought back to single-slice levels, since the model was trained on single slices. `match`: histogram-matched to the average single slice. `gamma`: darkened with *MIP gamma*. `scale`: multiplied by *MIP scale*. `none`: left as is. |
+| **Aggregation rule** | `maxmip` | Each pillar gets a mark on every slice. This rule decides how those marks become one final mark per pillar (see the table below). It is used for the main counts and the check image. Every rule's answer is still saved in `per_pillar/*.csv`, and the counts under the other rules go in `per_series_counts.csv`. |
+| **Inference batch size** | 32 | How many crops are scored at once. Lower it if you run out of memory. |
+| **Device** | `auto` | `auto` uses the GPU (graphics card) if one is available, otherwise the CPU. `cuda` (GPU) or `cpu` forces one. This applies to training too. |
+| **Write QC overlays** | on | Save `qc/<series>.png`: the image with a coloured ring round each pillar showing its mark. |
+| **MIP pass** | on | After scoring each slice, also score one combined picture per pillar (see [the MIP pass](#the-mip-pass)). |
+| **MIP projection** | `max` | How the slices are combined into one picture. `max`: keep the brightest value at each pixel across the slices. `topk`: average the *k* brightest values, which is less fooled by one unusually bright slice. |
+| **MIP top-k** | 2 | The *k* used by `topk`. |
+| **MIP dulling** | `match` | A combined picture is brighter than any single slice, but the model learned from single slices. This setting tones the combined picture back down. `match`: make its brightness spread match an average single slice. `gamma`: darken it using *MIP gamma*. `scale`: multiply it by *MIP scale*. `none`: leave it alone. |
 | **MIP gamma** | 1.6 | Used by `gamma` dulling; above 1 darkens. |
-| **MIP scale** | 0.7 | Used by `scale` dulling. |
-| **MIP shared normalisation** | off | Normalise all slices of a series against shared percentiles before projecting, instead of each slice separately. Keeps a second copy of the stack in memory. |
-| **MIP QC images per series** | 12 | Save up to this many side-by-side images per series where the MIP raised a pillar's class: the best single slice on the left, the projection on the right. 0 = none. |
+| **MIP scale** | 0.7 | Used by `scale` dulling; 0.7 means 70% as bright. |
+| **MIP shared normalisation** | off | Even out the brightness of all slices in a series together before combining, instead of each slice on its own. Uses a second copy of the images in memory. |
+| **MIP QC images per series** | 12 | Save up to this many side-by-side pictures per series, for pillars whose mark went up because of the combined picture: the best single slice on the left, the combined picture on the right. 0 = none. Use them to check the combined picture isn't fooling the model. |
 
-**Aggregation rules**
+**Aggregation rules: turning per-slice marks into one mark**
 
-| Rule | A pillar's class is… |
+| Rule | A pillar's final mark is… |
 |---|---|
-| `max` | the highest class predicted on any single slice. |
-| `consec2` | the highest class held (or exceeded) on at least 2 consecutive slices. It ignores one-slice misfires. |
-| `consec3` | the same, over 3 consecutive slices. |
-| `meanprob` | the class with the highest probability averaged over all slices. |
-| `q90` | the 90th percentile of the per-slice classes, rounded down. |
-| `maxmip` | the higher of `max` and the MIP pass's class. With the MIP pass off this equals `max`. |
+| `max` | the highest mark it got on any single slice. Simple, but one wrong slice can push it up. |
+| `consec2` | the highest mark it got (or beat) on at least 2 slices in a row. This ignores a one-slice mistake. |
+| `consec3` | the same, but 3 slices in a row. |
+| `meanprob` | the class the model was most confident about, averaged over all slices. |
+| `q90` | the 90th-percentile mark, rounded down: roughly the highest mark, ignoring the top 10% of slices. |
+| `maxmip` | the higher of `max` and the mark from the combined (MIP) picture. With the MIP pass off, this is the same as `max`. |
 
-### 5.8 Nuclei tab
+### 6.8 Nuclei tab
 
-| Field | Default | What it does |
+| Box | Default | What it does |
 |---|---|---|
-| **Fiji** | empty | The Fiji launcher (`ImageJ-win64.exe` on Windows), or the `Fiji.app` folder; the launcher is found inside it. **…** opens a file browser. |
-| **Nuclei folder name** | `nuclei` | The folder name that holds nuclei-channel slices. |
-| **Remake existing MIPs** | off | Off: a MIP already on disk is reused if it is newer than all its slices. On: every MIP is rebuilt. |
-| **StarDist probability threshold** | 0.7 | Detection confidence StarDist needs (0–1). Lower finds more, including more false objects. |
-| **Min equivalent diameter (um)** | 5.0 | Detections smaller than this (diameter of a circle of equal area) are rejected. 0 = no size filter. |
-| **Filter dark-centred objects** | on | Reject detections whose centre is dimmer than their average. These are usually hollow rings rather than nuclei. |
-| **Min centre / object brightness** | 0.9 | For that filter: the mean of the central ellipse (30% of the object's bounding box) ÷ the object's mean must be at least this. |
-| **Fallback pixel size (um)** | 0 | Pixel size for series that have no `calibration.json`, e.g. extracted before it was added. 0 = none: such series are skipped when a size filter is set. |
+| **Fiji** | empty | Where Fiji is: the Fiji program file (`ImageJ-win64.exe` on Windows), or the `Fiji.app` folder, in which case the program finds the file inside it. **…** opens a file browser. |
+| **Nuclei folder name** | `nuclei` | The name of the folders holding nuclei images. |
+| **Remake existing MIPs** | off | Off: a combined nuclei picture already on disk is reused if it is newer than all its slices. On: every one is rebuilt. |
+| **StarDist probability threshold** | 0.7 | How sure StarDist must be (0 to 1) before it counts something as a nucleus. Lower finds more nuclei, but also more false ones. |
+| **Min equivalent diameter (um)** | 5.0 | Objects smaller than this, in microns, are rejected. 0 = no size filter. |
+| **Filter dark-centred objects** | on | Reject objects whose middle is dimmer than the rest. These are usually hollow rings rather than real nuclei. |
+| **Min centre / object brightness** | 0.9 | For that filter: the brightness of the central part of the object (an oval covering 30% of its box), divided by the brightness of the whole object, must be at least this. |
+| **Fallback pixel size (um)** | 0 | The pixel size to use for series without a `calibration.json` file, for example ones unpacked before that file existed. 0 = none: those series are skipped when a size filter is set. |
 
 ---
 
-## 6. Stage by stage
+## 7. Each step explained
 
-### A. LIF extraction
+### A. Unpacking the LIF files
 
-**Reads:** the `.lif` files on the Run tab. **Writes:** `Root/<lif name>/<series>/<role>/*.png` and `Root/<lif name>/<series>/calibration.json`.
+**Reads:** the `.lif` files listed on the Run tab. **Writes:** `Root/<lif name>/<series>/<role>/*.png` and `Root/<lif name>/<series>/calibration.json`.
 
-1. Each LIF is opened with readlif and every image (series) in it is processed.
-2. **Channel assignment dialog.** The first time a channel setup is seen, a window opens titled *Confirm channel assignment – <series>*. For each channel it shows:
-   - a thumbnail of the middle z-slice (auto-contrasted)
-   - the channel number, and the LUT/dye name from the Leica metadata
-   - a drop-down to assign the channel's role: **nuclei**, **mbp**, **pillar** or **skip**. The suggested roles are channel 0 = nuclei, 1 = mbp, 2 = pillar; check them every time.
+A `.lif` file is Leica's own format, holding many z-stacks in many colours. This step turns it into ordinary PNG image files.
 
-   Press **Confirm mapping**. Closing the window also confirms whatever is selected. The answer is reused for every later series with the same channel metadata during this run. Different channel setups get their own dialog.
-3. Every slice (all z, all timepoints) of each assigned channel is saved as a PNG named `<series>_c<channel>_<colour>_z<z>_t<t>.png`:
-   - **Each slice is contrast-stretched on its own** (its minimum → black, its maximum → full).
-   - The **pillar** role is saved in a yellow colour map and every other role in cyan.
-   - **MBP stacks drop their first and last z-slice** (when there are more than 2 slices).
-4. The pixel size from the LIF metadata is saved to `calibration.json` for the nuclei count. A series without it prints a warning.
+1. Each LIF file is opened, and every series inside it is processed.
+2. **You confirm which channel is which.** The order of colours isn't always the same between experiments, so the program never guesses. The first time it meets a particular set of channels, a window opens called *Confirm channel assignment – <series>*. For each channel it shows:
+   - a small preview of the middle slice, brightened so you can see it
+   - the channel number and the dye name stored by the microscope
+   - a drop-down to choose what the channel is: **nuclei**, **mbp**, **pillar** or **skip** (ignore it). The suggestion is channel 0 = nuclei, 1 = mbp, 2 = pillar, but check it every time.
 
-If one LIF fails, its error is printed and the others continue. The stage fails only if none could be extracted. Characters not allowed in filenames (`<>:"/\|?*`) are replaced with `_` in LIF and series names.
+   Press **Confirm mapping**. Closing the window also confirms whatever is selected. Your answer is reused for every later series with the same channels during this run, and a different set of channels gets its own window.
+3. Every slice (every depth, every timepoint) of each chosen channel is saved as a PNG called `<series>_c<channel>_<colour>_z<z>_t<t>.png`:
+   - **Each slice is brightened on its own**: its darkest pixel becomes black and its brightest becomes full brightness. (This means you can't compare raw brightness between slices afterwards.)
+   - Pillar images are saved in yellow and all others in cyan, just so they're easy to tell apart by eye.
+   - **Myelin stacks lose their first and last slice** (when there are more than 2 slices).
+4. The size of one pixel, in microns, is read from the LIF file and saved to `calibration.json` for nuclei counting. A series without this information prints a warning.
 
-### 0. Pillar detection
+If one LIF file fails, its error is printed and the others carry on. The step only fails if none could be unpacked. Characters that aren't allowed in filenames (`<>:"/\|?*`) are replaced with `_` in file and series names.
 
-**Reads:** every pillar folder under Root. **Writes:** `Results/pillar_detection/<series>/`.
+### 0. Finding the pillars
+
+**Reads:** every pillar folder in Root. **Writes:** `Results/pillar_detection/<series>/`.
 
 For each pillar stack:
 
-1. **Loads every slice.** Slices of a different size from the first are skipped. Each pixel's intensity is the brightest of its R, G and B values, so the colour map doesn't dilute it.
-2. **Masks debris**: large, very bright regions, using the *Debris* settings.
-3. **Finds round blobs of pillar size** in each slice with an Otsu threshold. Each slice is also tried with its contrast **inverted**; the version that finds more pillars is kept, and the inverted slices are reported.
-4. **Drops noisy slices**, using *Usable slice fraction / min blobs*.
-5. **Merges** detections of the same pillar across slices.
-6. **Fits an axis-aligned lattice** (pitch and offset in x and y), then refines it. At least 6 merged detections are needed. With fewer, or with an implausible fit, the stack keeps its raw detections only, with no grid.
-7. **Fills the grid.** Every lattice node inside the grid extent becomes a site:
+1. **Loads every slice.** Any slice of a different size from the first is skipped. Each pixel's brightness is taken as the brightest of its red, green and blue values, so the yellow colour doesn't make it look dimmer.
+2. **Hides debris**: large, very bright patches such as whole cells or dust, using the *Debris* settings.
+3. **Finds round, pillar-sized blobs** on each slice. It uses **Otsu's threshold**, a standard method that automatically picks a brightness cut-off splitting the image into "bright things" and "background". Blobs of the wrong size or shape are thrown out. Pillars sometimes look dark rather than bright, so each slice is also tried with its brightness **flipped**. Whichever version finds more pillars is kept, and the flipped slices are listed.
+4. **Throws out blurry slices**, using *Usable slice fraction / min blobs*.
+5. **Merges sightings of the same pillar.** One pillar shows up on many slices, slightly shifted each time. Sightings close together are treated as one pillar. This has to happen before the next step, or the near-duplicates would make the pillars look much closer together than they are.
+6. **Fits the grid.** It works out the spacing (pitch) and position of the grid in the left-right and up-down directions, then fine-tunes it. The grid is assumed to be straight, not rotated. At least 6 pillars are needed; with fewer, or if the fit looks wrong, the stack keeps just the pillars it found, with no grid.
+7. **Fills in the grid.** Every grid point within the grid's extent becomes a site:
    - **detected**: a pillar was found there
-   - **inferred**: no pillar was found, so the position comes from the lattice
-   - **off-lattice**: a detection away from every node, discarded unless *Keep off-lattice blobs as sites* is on
-8. **Writes the outputs** and prints a per-stack summary with warnings. It warns when over 10% of detections are off-lattice, or over half the grid is inferred; check the QC image in either case.
+   - **inferred**: no pillar was found, so its position comes from the grid
+   - **off-lattice**: a blob away from every grid point, thrown away unless *Keep off-lattice blobs as sites* is on
 
-**Outputs per stack**
+   Filling in the gaps means the total number of pillars doesn't depend on how well each one was spotted. That matters, because the totals are used to work out percentages.
+8. **Saves the results** and prints a summary for each stack, with warnings. It warns when over 10% of the blobs were off-lattice, or over half the grid had to be filled in. In either case, look at the check image to see whether the grid fits properly.
 
-| File | Contents |
+**Files saved for each stack**
+
+| File | What's in it |
 |---|---|
-| `<stack>_coords.json` | Every site: position, lattice row/column, type, radius, best z, whether it is clipped by the edge, and local evidence. Also the lattice fit, the slices used, disregarded and flipped, and all settings used. Crops and scoring read this file. |
-| `<stack>_mask.png` | White discs where pillars were detected in the usable slices. |
-| `<stack>_grid_mask.png` | White discs at every grid site (only when a lattice was fitted). |
-| `<stack>_qc.png` | Max projection with circles: **red** = detected, **yellow** = inferred (a smaller circle means no local evidence), **blue** = off-lattice kept as a site. **Grey crosses** = off-lattice detections that were discarded. |
-| `<stack>_focus_stack.png` | Max projection with each pillar shown from the slice where it was sharpest. |
+| `<stack>_coords.json` | Every site: where it is, its grid row and column, its type, size, the slice where it's sharpest, whether it's cut off by the edge, and the local-evidence flag. Also the grid details, which slices were used, thrown out or flipped, and every setting used. Cropping and scoring read this file. |
+| `<stack>_mask.png` | White circles where pillars were found on the usable slices. |
+| `<stack>_grid_mask.png` | White circles at every grid site (only when a grid was fitted). |
+| `<stack>_qc.png` | **The check image.** All the slices stacked into one picture, with circles: **red** = detected, **yellow** = inferred (a smaller circle means no local evidence), **blue** = off-lattice kept as a site. **Grey crosses** = off-lattice blobs that were thrown away. Look at a few of these to make sure the grid fits. |
+| `<stack>_focus_stack.png` | All the slices stacked into one picture, with each pillar shown from the slice where it was sharpest. |
 
-### 1. Crops
+### 1. Cutting out crops
 
-**Reads:** pillar-detection output and the matching MBP stacks. **Writes:** into the Crops folder.
+**Reads:** the results of step 0 and the matching myelin stacks. **Writes:** into the Crops folder.
 
-1. Each pillar stack is paired with its MBP stack. The series name becomes `<series>/<position key>`.
-2. Sites are chosen. By default this is a stratified random sample of *Sites sampled per series*, honouring the *Include …* site options. With **every site**, all sites are chosen, and the sample is ranked first.
-3. Slices are chosen. By default *Slices per site* evenly spread over the Z range; with **every z-slice**, all slices in range.
-4. For each chosen slice, the MBP image (z-smoothed, then stretched between its 1st and 99.7th percentile) is cut around each site into an RGB crop:
-   - **red** = the MBP signal
-   - **green** = discs at every pillar position in the window
-   - **blue** = a small marker on the pillar being scored
+1. Each pillar stack is paired with its myelin stack. The series name becomes `<series>/<position key>`.
+2. **Sites are chosen.** By default this is a random sample of *Sites sampled per series*, taken fairly across the three site types, and following the *Include …* options. With **every site**, all sites are chosen, but the sample is put first.
+3. **Slices are chosen.** By default *Slices per site* slices, spread evenly through the Z range. With **every z-slice**, all slices in the range.
+4. **Each crop is made.** For each chosen slice, the myelin image is smoothed (Z smoothing), brightened so it uses the full range, and cut out around each site. The crop is a colour picture, but its three colours each carry a different piece of information:
+   - **red** = the myelin signal
+   - **green** = a circle at every pillar position in the window, so the model knows where the pillars are
+   - **blue** = a small dot on the pillar being scored, so the model knows which pillar the mark is for
 
-   The window is *Crop size* × pitch, resized to *Model input size*.
+   The window is *Crop size* × pitch wide, resized to *Model input size*.
 
-**Outputs**
+**Files saved**
 
-| File | Contents |
+| File | What's in it |
 |---|---|
-| `<series>/s<site>_z<n>.png` | One crop. `<n>` is the slice's position in the stack; the true z is in the manifest's `slice_key`. |
-| `manifest.csv` | One row per crop: `filepath, series, site_id, source, priority, slice_idx, slice_key, x, y`. It is sorted in labelling order, with the stratified sample (priority 0) first. |
-| `sites/<series>.csv` | Every site of the series: id, position, type, grid row/column, size. |
-| `preproc.json` | The crop geometry; copied into the model at training. |
+| `<series>/s<site>_z<n>.png` | One crop. `<n>` is the slice's position in the stack; the real slice number is in the manifest's `slice_key` column. |
+| `manifest.csv` | A spreadsheet listing every crop: `filepath, series, site_id, source, priority, slice_idx, slice_key, x, y`. It's in labelling order, with the fair sample (priority 0) first. |
+| `sites/<series>.csv` | Every site in the series: number, position, type, grid row/column, size. |
+| `preproc.json` | How the crops were cut; copied into the model at training. |
 
-Crops overwrite crops of the same name. `labels.csv` is never touched by this stage. The console warns when more than 5,000 crops are written; label in manifest order and stop when the classes stop improving.
+New crops replace old crops with the same name. Your labels (`labels.csv`) are never touched by this step. If more than 5,000 crops are made, the console warns you: nobody needs to label that many, so label in manifest order and stop once more labels stop helping.
 
-### 2. Labelling window
+### 2. The labelling window
 
-**Reads:** `Crops/manifest.csv` (and an existing `labels.csv`). **Writes:** `Crops/labels.csv`.
+**Reads:** `Crops/manifest.csv` (and `labels.csv`, if you've labelled before). **Writes:** `Crops/labels.csv`.
 
-The window shows one crop at a time, enlarged to 720 × 720, in manifest order. It opens at the **first crop not yet labelled**, so you can stop and resume at any time. Every label is saved to `labels.csv` the moment you press the key.
+This is where you give the model its examples. The window shows one crop at a time, enlarged to 720 × 720 pixels, in manifest order. It opens at the **first crop you haven't labelled yet**, so you can stop and come back whenever you like. Every label is saved the moment you press a key, so nothing is lost if you close the window.
 
 **The four classes**
 
 | Key | Class | Meaning |
 |---|---|---|
 | **0** | none | not wrapped |
-| **1** | partial_lt50 | somewhat wrapped (< 50%) |
-| **2** | mostly | ≥ 50%, with a gap visible |
+| **1** | partial_lt50 | somewhat wrapped (less than half way round) |
+| **2** | mostly | at least half way round, with a gap visible |
 | **3** | full | a complete ring |
 
 **Keys**
 
-| Key | Action |
+| Key | What it does |
 |---|---|
-| **0 1 2 3** | Label the current crop and move to the next one. |
-| **→ / ←** | Next / previous crop, without labelling. Use ← to go back and re-label. |
-| **u** | Undo the last label and jump back to that crop. Repeats back through the session. |
-| **v** | Cycle the view: *cyan* → *mbp* → *raw*. |
-| **+** (or **=**, keypad +) / **−** (or keypad −) | Brighten / darken faint MBP (display gamma, 0.4–4.0, starts at 1.6). |
-| **] / [** | More / less yellow fill on the pillar discs (0–0.9, starts at 0.10). |
-| **. / ,** | Stronger / weaker yellow pillar outlines (0–1, starts at 0.55). |
+| **0 1 2 3** | Label the crop and move to the next. |
+| **→ / ←** | Next / previous crop, without labelling. Use ← to go back and change a label. |
+| **u** | Undo your last label and jump back to that crop. Press again to keep going back. |
+| **v** | Switch view: *cyan* → *mbp* → *raw*. |
+| **+** (or **=**, keypad +) / **−** (or keypad −) | Brighten / darken faint myelin (from 0.4 to 4.0, starting at 1.6). |
+| **] / [** | More / less yellow filling in the pillar circles (from 0 to 0.9, starting at 0.10). |
+| **. / ,** | Stronger / weaker yellow pillar outlines (from 0 to 1, starting at 0.55). |
 | **q**, or closing the window | Save and quit. Training starts next, if ticked. |
 
-The display settings change only what you see; the crop files are never modified.
+The brightness and colour controls only change what you see on screen. The crop files themselves are never changed, so they can't affect the training.
 
 **Views**
 
-| View | Shows |
+| View | What it shows |
 |---|---|
-| **cyan** | MBP in cyan, pillar discs in translucent yellow, and a white outline round the pillar being scored. |
-| **mbp** | MBP alone in cyan, with a white circle round the pillar being scored. Use it to judge the wrap without the overlays. |
-| **raw** | The crop exactly as the model sees it: red = MBP, green = pillars, blue = target marker. |
+| **cyan** | Myelin in cyan, pillar circles in see-through yellow, and a white outline round the pillar you are marking. |
+| **mbp** | Myelin on its own in cyan, with a white circle round the pillar you are marking. Use this to judge the wrap without the overlays getting in the way. |
+| **raw** | The crop exactly as the model sees it: red = myelin, green = pillars, blue = target dot. |
 
-**Status line**: position in the list, total labelled, series, site number, site type (when not *detected*), z, the current label, and the display settings. The two lines underneath list the classes and the keys. When you pass the last crop, the window shows *Done – press q to quit*. The console then prints the label count per class.
+**The status line** shows where you are in the list, how many you've labelled, the series, site number, site type (when it isn't *detected*), slice, the current label, and the display settings. The two lines below it list the classes and the keys. After the last crop the window says *Done – press q to quit*, and the console prints how many crops you gave each class.
 
 `labels.csv` columns: `filepath, label, series, site_id, source, slice_key`.
 
-### 3. Training (fresh)
+### 3. Training a model from scratch
 
 **Reads:** `Crops/labels.csv` and the crops. **Writes:** the Model folder.
 
-1. Rows whose crop file is missing are dropped. The class counts are printed, with a warning for any class with fewer than 20 examples.
-2. Labelled crops are split into train and eval by *Split by* / *Hold-out fraction*. Both sides must be non-empty.
-3. The *Backbone* is loaded with a new 4-class head and fine-tuned:
-   - training crops are randomly rotated and flipped (all 8 symmetries of the square lattice)
-   - optional class-weighted loss
-   - 10% learning-rate warm-up, and mixed precision on GPU
-4. After every epoch the model is evaluated, and a checkpoint is saved (the 2 most recent are kept). At the end, the **epoch with the best quadratic weighted kappa (QWK)** is restored.
-5. The final metrics and the confusion matrix are printed and saved.
+1. Any label whose crop file has gone missing is dropped. The number of crops per class is printed, with a warning for any class with fewer than 20 examples (the model won't be reliable for it).
+2. **Your labelled crops are split into a training set and a test set**, using *Split by* and *Hold-out fraction*. Both sets must have something in them.
+3. **The backbone is loaded and taught the four classes.** It is given a new final layer that outputs the four classes, and then trained:
+   - Each training crop is randomly rotated (by 90°, 180° or 270°) and/or mirrored, in all 8 possible combinations. A wrap looks the same whichever way up it is, so this gives the model more variety for free without changing the answer.
+   - Mistakes on rare classes can be made to count for more (*Class-weighted loss*).
+   - The learning rate starts small and ramps up over the first 10% of training ("warm-up"). On a GPU, a faster, lower-precision number format is used.
+4. **After every epoch the model is tested** on the test set and a snapshot (a **checkpoint**) is saved; the 2 most recent are kept. At the end, the snapshot with the best **quadratic weighted kappa (QWK)** is kept as the final model (see the table below).
+5. The final scores and the **confusion matrix** (explained below) are printed and saved.
 
-**Metrics**
+**How good is the model? The scores explained**
 
-| Metric | Meaning |
+| Score | What it means |
 |---|---|
-| `accuracy` | Exact-class agreement. |
-| `adjacent_acc` | Agreement within one class. |
-| `mae` | Mean absolute class error. |
-| `qwk` | Quadratic weighted kappa: agreement on an ordered scale, where large errors cost more. Used to pick the best epoch. |
+| `accuracy` | The fraction of test crops given exactly the right class. |
+| `adjacent_acc` | The fraction within one class of the right answer (e.g. a 2 marked as 1 or 3 still counts). |
+| `mae` | Mean absolute error: on average, how many classes out the model is. 0 is perfect. |
+| `qwk` | Quadratic weighted kappa: a measure of agreement for marks that are in order. It goes from 0 (no better than guessing) to 1 (perfect agreement), and punishes big mistakes much more than small ones. Being two classes out costs four times as much as being one class out. This is the score used to pick the best snapshot. |
 
-**Outputs:** the model files (`config.json`, weights, image-processor settings), `preproc.json`, `confusion_matrix.csv` (rows = true class, columns = predicted), and `checkpoint-*` folders.
+**Outputs:** the model files (`config.json`, the learned weights, and the image settings), `preproc.json`, `confusion_matrix.csv`, and `checkpoint-*` folders. The **confusion matrix** is a table: each row is the true class and each column is the class the model gave. The diagonal shows correct answers; everything else shows which classes get mixed up.
 
-### 3B. Continue training
+### 3B. Continuing to train an existing model
 
-**Reads:** the Parent model, `Crops/labels.csv` (the **new** set), and optionally `Old crops/labels.csv`. **Writes:** the Model folder.
+**Reads:** the Parent model, `Crops/labels.csv` (the **new** crops), and optionally `Old crops/labels.csv`. **Writes:** the Model folder.
 
-1. Loads both crop sets. Series names are tagged `new:` / `old:` so they never collide. Without an old set, a warning explains that nothing then guards against forgetting.
-2. **Checks crop geometry** against the parent's `preproc.json`: crop size, input size, pillar radius and edge sliding. A mismatch stops the run unless *Continue: allow crop-geometry mismatch* is on.
-3. Splits **each** set into train and eval on its own series, and trains on the union of both training parts.
-4. Applies *Continue: freeze first N blocks*, if set.
-5. **Evaluates the parent on each eval set ("Before")**. With *Continue: evaluate only*, it stops here.
-6. Trains with the *Continue:* learning rate and epochs (and early stopping, if on), then **evaluates again ("After")**, per set.
-7. Prints QWK before → after for each set. If the old set dropped by more than 0.02, it warns that this is forgetting, and suggests a lower learning rate, fewer epochs, or freezing 6 blocks.
+Use this when you have a model that already works and a new batch of images (say, a new experiment) that it should also handle. It is quicker than starting from scratch. The risk is that the model **forgets** what it learned before while learning the new batch, so this step has several safeguards.
 
-**Outputs:** the model files, `preproc.json` (from the new crops, else the parent's), `confusion_matrix_new.csv`, `confusion_matrix_old.csv`, and `train_manifest.json` (parent, crop sets, sizes, class counts, settings, and before/after metrics).
+1. **Loads both sets of crops.** Series names are tagged `new:` or `old:` so they can't get mixed up. Without an old set, a warning explains that nothing then protects against forgetting.
+2. **Checks the new crops were cut the same way** as the parent model's (crop size, input size, pillar radius and edge sliding). If not, the run stops, unless *Continue: allow crop-geometry mismatch* is on.
+3. **Splits each set** into training and test parts on its own series, and trains on both training parts together.
+4. Locks the first layers, if *Continue: freeze first N blocks* is set.
+5. **Tests the parent model on each test set ("Before").** With *Continue: evaluate only*, it stops here.
+6. **Trains** with the *Continue:* learning rate and epochs (and early stopping, if on), then **tests again ("After")** on each set.
+7. **Prints the QWK before → after** for each set. If the old set's score dropped by more than 0.02, it warns that the model is forgetting, and suggests a smaller learning rate, fewer epochs, or freezing 6 blocks.
 
-After continue training, re-score **every** series with the new model before comparing conditions.
+**Outputs:** the model files, `preproc.json` (from the new crops, otherwise the parent's), `confusion_matrix_new.csv`, `confusion_matrix_old.csv`, and `train_manifest.json`, a record of the parent model, crop sets, sizes, class counts, settings, and before/after scores.
+
+After continuing training, re-score **every** series with the new model before comparing experiments. Counts from the old and new models aren't directly comparable.
 
 ### 4. Scoring
 
-**Reads:** the Model folder, pillar-detection output, the MBP stacks. **Writes:** into the Results folder.
+**Reads:** the Model folder, the results of step 0, and the myelin stacks. **Writes:** into the Results folder.
 
-For each series:
+This is where the trained model does the work. For each series:
 
-1. Builds the site list with the *Include …* options, and selects slices in the Z range.
-2. For every slice: z-smooths and stretches it, crops every site with the **model's** crop geometry, and gets the 4 class probabilities for each site.
-3. Takes the most likely class for each site on each slice, then combines the slices with **every** aggregation rule.
-4. Runs the MIP pass, if on.
-5. Writes the CSVs and the QC overlay, and prints the headline counts.
+1. Builds the list of sites (following the *Include …* options) and picks the slices in the Z range.
+2. For every slice: smooths and brightens it, cuts out every site using the **model's** saved crop settings, and asks the model how likely each of the 4 classes is for each site.
+3. Takes the most likely class for each site on each slice, then combines the slices into one mark per pillar with **every** aggregation rule.
+4. Runs the MIP pass, if it's on.
+5. Saves the spreadsheets and the check image, and prints the main counts.
 
-It **warns** when:
-- the MIP raised more than 10% of pillars (check `qc/mips/<series>/`)
-- `max`/`maxmip` and `consec2` disagree on more than 10% of pillars (likely single-slice misfires)
+It **warns** you when:
+- the MIP pass raised more than 10% of pillars (check the pictures in `qc/mips/<series>/`)
+- `max`/`maxmip` and `consec2` disagree on more than 10% of pillars (probably mistakes on single slices)
 
 #### The MIP pass
 
-A pillar wrapped across several slices may never look fully wrapped on any one slice. For each site, the MIP pass:
+**MIP** stands for **maximum intensity projection**: squashing a stack of slices into one picture by keeping the brightest value at each pixel.
 
-1. takes the slices where it scored above class 0
-2. projects their crops into one image (*MIP projection*)
-3. pulls the brightness back to single-slice levels (*MIP dulling*)
-4. scores that projected crop once
+Why it's needed: a wrap can be tilted, so one part of the ring is sharp on one slice and another part on a different slice. No single slice then shows the whole ring, and the pillar would be under-marked. For each site, the MIP pass:
 
-Sites that scored 0 on every slice are not projected. The `maxmip` rule takes the higher of the per-slice maximum and the MIP class.
+1. takes the slices where the site got a mark above 0
+2. squashes their crops into one picture (*MIP projection*)
+3. tones its brightness back down to single-slice levels (*MIP dulling*), because the model was trained on single slices and could be fooled by extra brightness
+4. scores that one picture
+
+Sites that got 0 on every slice aren't squashed. The `maxmip` rule takes whichever is higher: the best single-slice mark, or the MIP mark. So the MIP pass can only raise a mark, never lower it.
 
 **Outputs:** see [Results folder](#results-folder).
 
-### N. Nuclei count
+### N. Counting nuclei
 
-**Reads:** every nuclei folder under Root, plus each series' `calibration.json`. **Writes:** `Results/nuclei/`.
+**Reads:** every nuclei folder in Root, plus each series' `calibration.json`. **Writes:** `Results/nuclei/`.
 
-1. **One maximum-intensity projection (MIP) per nuclei stack** is saved as an 8-bit TIFF, `Results/nuclei/<series>/<stack>_MIP.tif`. An existing MIP that is newer than all its slices is reused, unless *Remake existing MIPs* is on.
-2. **The pixel size** comes from `calibration.json`, otherwise from *Fallback pixel size*. If there is neither and a size filter is set, that stack is skipped and marked in the summary. With the size filter at 0, sizes are left in pixels.
-3. **Fiji is started once for all MIPs** with a generated macro, `_count_nuclei.ijm`. For each MIP, the macro:
+This counts the cell nuclei in each field of view, using **StarDist**, a ready-trained tool for spotting nuclei, which runs inside the image program **Fiji**.
+
+1. **Each nuclei stack is squashed into one picture** (a MIP, as above) and saved as an 8-bit TIFF image, `Results/nuclei/<series>/<stack>_MIP.tif`. One already on disk is reused if it's newer than all its slices, unless *Remake existing MIPs* is on.
+2. **The pixel size** comes from `calibration.json`, or else from *Fallback pixel size*. If there's neither and a size filter is set, that stack is skipped and marked in the summary. With the size filter at 0, sizes are left in pixels.
+3. **Fiji is started once, for all the pictures**, with an automatically written script (a "macro"), `_count_nuclei.ijm`. For each picture, the macro:
    - opens it and sets its pixel size
-   - runs StarDist (*Versatile (fluorescent nuclei)*: normalisation 1–99.8%, NMS 0.4, 2-pixel boundary exclusion) at the chosen probability threshold
-   - saves the unfiltered ROIs and outlines
-   - rejects detections that are too small or dark-centred, recording each detection's measurements
-   - saves the filtered ROIs, outlines and a count
+   - runs StarDist (model *Versatile (fluorescent nuclei)*: brightness normalised between the 1st and 99.8th percentiles, overlap threshold 0.4, ignoring objects within 2 pixels of the edge) at your probability threshold
+   - saves every outline it found (the "regions of interest", or **ROIs**) before filtering
+   - rejects objects that are too small or dark in the middle, recording measurements of each object
+   - saves the filtered outlines and a count
 
-   Fiji closes itself when done. These are the same StarDist settings and filters as the `LIF_Nuclei_Count_ExcludeHollow_5um` macros, applied to the pipeline's MIPs instead of the LIF.
+   Fiji closes itself when it's done. These are the same StarDist settings and filters as the older `LIF_Nuclei_Count_ExcludeHollow_5um` macros, but run on the pipeline's MIPs instead of directly on the LIF file.
 4. **The counts are collected** into `nuclei_summary.csv`, and a table is printed.
 
-Close any open Fiji window before running. If the macro hits an error, Fiji stays open on the error dialog; read it, then close Fiji, and the pipeline marks the remaining stacks *not counted*. Rerunning retries them, and the MIPs are reused.
+Close any open Fiji window before running. If the macro hits an error, Fiji stays open showing the error message. Read it, then close Fiji, and the program marks the remaining stacks as *not counted*. Running again retries them, reusing the MIPs already made.
 
-The counts can differ slightly from running the old macros on the `.lif` directly. This is because extraction contrast-stretches each slice separately.
+The counts can differ slightly from running the old macros straight on the `.lif` file. That's because step A brightens each slice separately.
 
 ---
 
-## 7. Checks before a run
+## 8. Checks before a run
 
-When you press **Run ▶** (or run headless), the plan is checked first.
+When you press **Run ▶** (or run from the command line), the program checks your plan first, so you don't find a problem halfway through a long run.
 
-**Errors** (the run does not start):
+**Errors** (the run won't start until you fix them):
 
-| Message | Cause |
+| Message | What it means |
 |---|---|
-| Root folder is empty / Results folder is empty | Set them on the Paths tab. |
-| Z range '…' must be blank or lo:hi | A badly formatted Z range. |
-| LIF extraction is ticked but no .lif files were added | Add files, or untick A. |
-| Root folder does not exist | Only checked when extraction is off. |
-| Crops folder is empty / Model folder (output) is empty | Train mode. |
-| Continue training needs a parent model folder containing a trained model | The Parent model has no `config.json`. |
-| Parent model and output model folders must differ | The parent would be overwritten. |
-| Old crops folder has no labels.csv | The replay set is not labelled. |
-| Scoring needs a trained model in the Model folder | Score mode, and the Model folder has no `config.json`. |
-| Nuclei count: Fiji path is empty / Fiji not found / no Fiji launcher in … | Fix the Fiji path on the Nuclei tab. |
-| Nuclei StarDist probability must be between 0 and 1 / … zero or greater | A bad value on the Nuclei tab. |
+| Root folder is empty / Results folder is empty | Fill them in on the Paths tab. |
+| Z range '…' must be blank or lo:hi | The Z range is typed wrongly; use e.g. `5:45`. |
+| LIF extraction is ticked but no .lif files were added | Add some files, or untick A. |
+| Root folder does not exist | Only checked when step A is off. |
+| Crops folder is empty / Model folder (output) is empty | Train mode needs both. |
+| Continue training needs a parent model folder containing a trained model | The Parent model folder has no `config.json`, so there's no model in it. |
+| Parent model and output model folders must differ | Otherwise the parent would be overwritten. |
+| Old crops folder has no labels.csv | The old crop set hasn't been labelled. |
+| Scoring needs a trained model in the Model folder | Score mode, but the Model folder has no `config.json`. |
+| Nuclei count: Fiji path is empty / Fiji not found / no Fiji launcher in … | Fix the Fiji box on the Nuclei tab. |
+| Nuclei StarDist probability must be between 0 and 1 / … zero or greater | A value on the Nuclei tab is out of range. |
 
-**Warnings** (you are asked *Run anyway?*):
+**Warnings** (you're asked *Run anyway?*):
 
-- Pillar detection is off and `Results/pillar_detection` doesn't exist yet.
-- Cropping is off and there is no `manifest.csv` in the Crops folder.
+- Pillar finding is off, and `Results/pillar_detection` doesn't exist yet.
+- Cropping is off, and there's no `manifest.csv` in the Crops folder.
 - A model already exists in the Model folder and will be overwritten.
-- Rule `maxmip` with the MIP pass off gives the same counts as `max`.
-- No StarDist plugin was found in the chosen Fiji.
+- Rule `maxmip` is chosen but the MIP pass is off, so the counts will be the same as `max`.
+- No StarDist add-on was found in the chosen Fiji.
 
 ---
 
-## 8. Command line
+## 9. Running from the command line
+
+You can skip the window and run with saved settings, which is useful for long scoring runs on another computer.
 
 ```
 python Myelination.py [--headless] [--mode train|score|none] [--nuclei] [--settings FILE]
 ```
 
-| Option | Effect |
+| Option | What it does |
 |---|---|
-| *(none)* | Open the settings window. |
-| `--headless` | No window: run straight away with the saved settings. Warnings are printed; errors stop the run. |
-| `--mode train\|score\|none` | Override the saved mode for this run. |
-| `--nuclei` | Also run the nuclei count this time. It can only turn N on; to turn it off, untick it and save. |
-| `--settings FILE` | Use another settings file instead of `wrap_pipeline_settings.json`. Useful for keeping several configurations. |
+| *(nothing)* | Opens the settings window as normal. |
+| `--headless` | No window: runs straight away with your saved settings. Warnings are printed, and errors stop the run. |
+| `--mode train\|score\|none` | Uses this mode for this run, instead of the saved one. |
+| `--nuclei` | Also counts nuclei this time. It can only switch N on; to switch it off, untick it in the window and save. |
+| `--settings FILE` | Uses a different settings file instead of `wrap_pipeline_settings.json`. Handy for keeping separate setups for different experiments. |
 
 Examples:
 
 ```
 python Myelination.py --headless --mode score                  score with saved settings
-python Myelination.py --headless --mode none --nuclei          nuclei count only
-python Myelination.py --settings cohort2.json                   window, using another settings file
+python Myelination.py --headless --mode none --nuclei          count nuclei only
+python Myelination.py --settings cohort2.json                   open the window with another settings file
 ```
 
-**Exit codes:** 0 = finished, 1 = a stage failed, 2 = the pre-run check found errors.
+**Exit codes** (a number the program gives back when it finishes, useful in scripts): 0 = finished fine, 1 = a step failed, 2 = the checks before the run found errors.
 
-**Headless runs still open windows in two stages.** LIF extraction asks for channel roles, and labelling is interactive. Untick them for unattended runs. If tkinter isn't installed at all, the program runs headless automatically, and those two stages stop with an error.
+**Two steps still open windows, even in headless mode.** Step A asks you to confirm channels, and labelling needs you to press keys. Untick them for runs nobody is watching. If tkinter isn't installed at all, the program runs headless automatically, and those two steps stop with an error.
 
 ---
 
-## 9. Output reference
+## 10. Every output file
 
 ### Root folder
 
@@ -602,22 +677,22 @@ python Myelination.py --settings cohort2.json                   window, using an
 ### Crops folder
 
 ```
-manifest.csv             crops in labelling order
+manifest.csv             list of crops, in labelling order
 labels.csv               your labels
-preproc.json             crop geometry
-sites/<series>.csv       all sites per series
+preproc.json             how the crops were cut
+sites/<series>.csv       all sites in each series
 <series>/s####_z###.png  the crops
 ```
 
 ### Model folder
 
 ```
-config.json, model weights, preprocessor_config.json   the model
-preproc.json                                           crop geometry it was trained with
-confusion_matrix.csv                                   fresh training
-confusion_matrix_new.csv, confusion_matrix_old.csv     continue training
-train_manifest.json                                    continue training
-checkpoint-*/                                          per-epoch checkpoints (can be deleted)
+config.json, model weights, preprocessor_config.json   the model itself
+preproc.json                                           how its training crops were cut
+confusion_matrix.csv                                   from training from scratch
+confusion_matrix_new.csv, confusion_matrix_old.csv     from continued training
+train_manifest.json                                    from continued training
+checkpoint-*/                                          per-epoch snapshots (safe to delete)
 ```
 
 ### Results folder
@@ -627,12 +702,12 @@ pillar_detection/<series>/<stack>_coords.json, _mask.png, _grid_mask.png, _qc.pn
 
 sites/<series>.csv             every site used for scoring
 per_slice/<series>.csv         one row per site per slice
-per_pillar/<series>.csv        one row per site
-per_stack_counts.csv           class counts per slice
-per_series_counts.csv          everything per series
-directory_summary.csv          the headline table, with a TOTAL row
-qc/<series>.png                scoring overlay
-qc/mips/<series>/site####_slice<a>_mip<b>.png   MIP raised a site from class a to b
+per_pillar/<series>.csv        one row per site (the final marks)
+per_stack_counts.csv           class counts on each slice
+per_series_counts.csv          everything, per series
+directory_summary.csv          the main results table, with a TOTAL row (start here)
+qc/<series>.png                scoring check image
+qc/mips/<series>/site####_slice<a>_mip<b>.png   the MIP raised a site from class a to b
 
 nuclei/nuclei_summary.csv
 nuclei/<series>/<stack>_MIP.tif
@@ -640,107 +715,154 @@ nuclei/<series>/<stack>_unfiltered_ROIs.zip, _unfiltered_outlines.png
 nuclei/<series>/<stack>_filtered_ROIs.zip,   _filtered_outlines.png
 nuclei/<series>/<stack>_detection_measurements.csv
 nuclei/<series>/<stack>_count.csv
-nuclei/_count_nuclei.ijm, _fiji_jobs.tsv, _fiji_done.txt   (working files for the Fiji run)
+nuclei/_count_nuclei.ijm, _fiji_jobs.tsv, _fiji_done.txt   (working files used during the Fiji run)
 ```
 
-**Scoring CSV columns**
+**What's in the scoring spreadsheets**
 
 | File | Columns |
 |---|---|
-| `per_slice/<series>.csv` | `site_id, source, slice_idx, slice_key, pred` (class on that slice), `p0–p3` (probabilities) |
-| `per_pillar/<series>.csv` | `site_id, x, y, source, grid_i, grid_j, n_slices`, `agg_<rule>` for every rule, `mip_class`, `n_mip_slices` (slices projected), `mip_conf`, `mip_upgraded` (MIP class > per-slice max), `mean_conf` (mean top probability across slices) |
-| `per_stack_counts.csv` | per series and slice: `det_class_0–3` (detected sites), `all_class_0–3` (all sites) |
-| `per_series_counts.csv` | site counts by type, `lattice_ok`, `pitch_px`, slices, rule, denominator, MIP settings, `n_mip_scored`, `n_mip_upgraded`, headline `class_<k>_<name>` and `pct_class_<k>`, `det_class_*`, `all_class_*`, and `alt_<rule>_class_*` for every other rule |
-| `directory_summary.csv` | The headline subset of `per_series_counts.csv`, one row per series plus `TOTAL` |
+| `per_slice/<series>.csv` | `site_id, source, slice_idx, slice_key, pred` (the class on that slice), `p0–p3` (how likely each class was) |
+| `per_pillar/<series>.csv` | `site_id, x, y, source, grid_i, grid_j, n_slices`, `agg_<rule>` (the final mark under each rule), `mip_class`, `n_mip_slices` (how many slices went into the MIP), `mip_conf`, `mip_upgraded` (whether the MIP raised the mark), `mean_conf` (how confident the model was on average) |
+| `per_stack_counts.csv` | for each series and slice: `det_class_0–3` (counts over detected sites), `all_class_0–3` (counts over all sites) |
+| `per_series_counts.csv` | site counts by type, `lattice_ok` (whether the grid fit is trusted), `pitch_px`, slices, rule, denominator, MIP settings, `n_mip_scored`, `n_mip_upgraded`, the main counts `class_<k>_<name>` and percentages `pct_class_<k>`, `det_class_*`, `all_class_*`, and `alt_<rule>_class_*` for every other rule |
+| `directory_summary.csv` | The most important columns of `per_series_counts.csv`, one row per series plus a `TOTAL` row |
 
-**Scoring QC overlay** (`qc/<series>.png`): the last slice in the Z range, with a ring per pillar coloured by class under the chosen rule. **Grey** = 0, **blue** = 1, **amber** = 2, **green** = 3. Thin rings are detected sites; thick rings are inferred or off-lattice.
+**The scoring check image** (`qc/<series>.png`): the last slice in the Z range, with a ring round each pillar coloured by its final mark under the chosen rule. **Grey** = 0, **blue** = 1, **amber** = 2, **green** = 3. Thin rings are detected sites; thick rings are inferred or off-lattice.
 
-**`nuclei_summary.csv` columns:** `series, stack, status` (counted / skipped: no pixel size / not counted / unreadable count file), `n_slices_in_mip, initial_detections, below_min_diameter, dark_centre, total_rejected, retained_nuclei, pixel_width_um, pixel_height_um, calibration` (where the pixel size came from), the four filter settings, and `mip`. The two reject columns can overlap, since one object can be both too small and dark-centred. **`retained_nuclei` is the count.**
+**`nuclei_summary.csv` columns:** `series, stack, status` (counted / skipped: no pixel size / not counted / unreadable count file), `n_slices_in_mip, initial_detections, below_min_diameter, dark_centre, total_rejected, retained_nuclei, pixel_width_um, pixel_height_um, calibration` (where the pixel size came from), the four filter settings, and `mip`. The two reject columns can overlap, because one object can be both too small and dark-centred. **`retained_nuclei` is the final count.**
 
-**`<stack>_detection_measurements.csv` columns** (one row per StarDist detection): `Detection, X_pixels, Y_pixels, Area_um2, Equivalent_diameter_um, Object_mean, Centre_mean, Centre_ratio, Too_small, Dark_centre, Rejected`.
+**`<stack>_detection_measurements.csv` columns** (one row per object StarDist found): `Detection, X_pixels, Y_pixels, Area_um2, Equivalent_diameter_um, Object_mean, Centre_mean, Centre_ratio, Too_small, Dark_centre, Rejected`.
 
 ---
 
-## 10. Typical workflows
+## 11. Common jobs, step by step
 
-**First model, from raw LIFs**
+**Making your first model, starting from LIF files**
 1. Paths tab: set Root. Press *Put Crops and Results inside Root*, then set the Model folder.
-2. Run tab: choose **Train a model**. Tick A (add the LIFs), 0, 1, 2 and 3 (fresh). Press **Run**.
-3. Confirm the channel roles when asked. Check a few `pillar_detection/…_qc.png` images, then label in the window that opens. Close it to start training.
+2. Run tab: choose **Train a model**. Tick A (and add the LIF files), 0, 1, 2 and 3 (fresh). Press **Run**.
+3. Confirm the channels when asked. Look at a few `pillar_detection/…_qc.png` images to check the pillars were found properly, then label crops in the window that opens. Close it to start training.
 
-**Label more and retrain from scratch:** Train mode, with A and 0 off. Tick 1 with *every site* on, then 2 and 3. Labelling resumes where you stopped. Cropping again does not touch your labels.
+**Labelling more and retraining from scratch:** Train mode, with A and 0 unticked (they're already done). Tick 1 with *every site* on, then 2 and 3. Labelling picks up where you stopped. Cutting crops again doesn't touch your labels.
 
-**Score new data:** Score mode. Tick A and 0 for new LIFs, or neither if they are already extracted and detected. Set the Model folder to the trained model and press **Run**. Read `directory_summary.csv`.
+**Scoring new data:** Score mode. Tick A and 0 for new LIF files, or neither if they've already been unpacked and had pillars found. Set the Model folder to your trained model and press **Run**. Then open `directory_summary.csv`.
 
-**Adapt a model to a new batch:** Train mode with 3 set to *continue*. Set the Parent model, a **new** Model folder, the new batch's Crops folder, and the parent's crops as *Old crops (replay)*. Tick *Continue: evaluate only* first. Train only if the "new" score is poor.
+**Updating a model for a new batch of images:** Train mode, with 3 set to *continue*. Set the Parent model, a **new** Model folder, the new batch's Crops folder, and the parent's crops as *Old crops (replay)*. Tick *Continue: evaluate only* first, to see how the existing model does. Only train if its score on the new crops is poor.
 
-**Nuclei only:** mode **Neither**. Tick N (plus A if not yet extracted), set the Fiji path on the Nuclei tab, and press **Run**. From the command line: `python Myelination.py --headless --mode none --nuclei`.
+**Counting nuclei only:** mode **Neither**. Tick N (plus A if the files aren't unpacked yet), set the Fiji path on the Nuclei tab, and press **Run**. From the command line: `python Myelination.py --headless --mode none --nuclei`.
 
 ---
 
-## 11. Troubleshooting
+## 12. When something goes wrong
 
 | Problem | What to do |
 |---|---|
-| *no 'pillar' folders found* / *no 'nuclei' folders found* | Check the Root folder and the folder-name settings. Folders are found at any depth, but the names must match. |
-| *no pillar-detection output for series …* | Run pillar detection, or check that the Results folder is the one detection wrote to. |
-| *no matching mbp stack for …* | The pillar and MBP filenames don't share a position key once `_c<N>_<colour>` and `_z<n>` are removed. Check the names, e.g. a different `_t` timepoint or a renamed series. |
-| *(ignored N file(s) with no recognisable z-index token)* | These files lack `_z<number>` before `_` or `.`. |
-| *too few raw candidates to fit a lattice* | Fewer than 6 pillars were found. Check the pillar diameter range against `<stack>_mask.png`, and the debris settings. |
-| Many inferred or off-lattice sites | Open `<stack>_qc.png`. Adjust the diameters, *Max eccentricity* or *Off-lattice residual*. |
-| *… crops were cut with different geometry* | Recut the new crops with the parent model's crop settings, or tick *Continue: allow crop-geometry mismatch*. |
-| *Classes [...] have <20 examples* | Label more of those classes, e.g. with *every site* on, so later manifest rows add variety. |
+| *no 'pillar' folders found* / *no 'nuclei' folders found* | Check the Root folder and the folder-name settings. Folders are found however deep they are, but the names must match. |
+| *no pillar-detection output for series …* | Run step 0, or check that the Results folder is the same one step 0 saved into. |
+| *no matching mbp stack for …* | The pillar and myelin filenames don't match up once `_c<N>_<colour>` and `_z<n>` are removed. Check the names, e.g. a different `_t` timepoint or a renamed series. |
+| *(ignored N file(s) with no recognisable z-index token)* | These files don't have `_z<number>` followed by `_` or `.` in their name. |
+| *too few raw candidates to fit a lattice* | Fewer than 6 pillars were found. Compare the pillar diameter settings with `<stack>_mask.png`, and check the debris settings. |
+| Lots of inferred or off-lattice sites | Open `<stack>_qc.png`. Try adjusting the diameters, *Max eccentricity* or *Off-lattice residual*. |
+| *… crops were cut with different geometry* | Cut the new crops again with the parent model's crop settings, or tick *Continue: allow crop-geometry mismatch*. |
+| *Classes [...] have <20 examples* | Label more crops of those classes, e.g. with *every site* on, so later crops in the list add variety. |
 | Out of memory during training or scoring | Lower *Batch size* / *Inference batch size*, or turn off *MIP shared normalisation*. |
 | *training/scoring needs torch and transformers* | `pip install torch transformers accelerate`. |
 | *LIF extraction needs readlif* | `pip install readlif`. |
-| Fiji opens and stops on an error | Usually StarDist or CSBDeep is missing: enable both update sites and restart Fiji. Close Fiji and rerun; MIPs are reused. |
-| *skipped: no pixel size* in the nuclei summary | Re-extract that LIF (this writes `calibration.json`), or set *Fallback pixel size (um)*. |
-| The labelling window doesn't respond to keys | Click on it once to give it keyboard focus. |
+| Fiji opens and stops on an error | Usually StarDist or CSBDeep isn't switched on. Turn on both update sites and restart Fiji, then close Fiji and run again; the MIPs are reused. |
+| *skipped: no pixel size* in the nuclei summary | Unpack that LIF file again (which writes `calibration.json`), or set *Fallback pixel size (um)*. |
+| The labelling window ignores key presses | Click on it once, so it's the active window. |
+| Training or scoring is very slow | You may have the CPU-only version of torch. See [the note about GPUs](#2-what-you-need-to-install). |
 
 ---
 
-## 12. Running it as an application
+## 13. Turning it into a double-click app
 
-`build_app.bat` sets everything up for you. It finds or installs Python, installs every library into a private environment (`python_env`), and builds `Myelination.exe`. You don't need to install anything by hand first.
+`build_app.bat` sets everything up for you. It finds or installs Python, installs every library into a private folder (`python_env`), and builds `Myelination.exe`, a program you can double-click. You don't need to install anything by hand first.
 
 ### Building `Myelination.exe`
 
-1. Put `build_app.bat` next to `Myelination.py` and **double-click it**. You need an internet connection and about 10 GB of free disk space.
-2. It works through five steps, printing each:
+1. Put `build_app.bat` in the same folder as `Myelination.py` and **double-click it**. You need an internet connection and about 10 GB of free disk space.
+2. It works through five steps, printing each one:
 
    | Step | What happens |
    |---|---|
-   | 1. Python | Looks for Python 3.12, 3.13, 3.11, 3.10 or 3.14 (with tkinter), in that order. If there is none, it offers to install Python 3.12 with *winget*; otherwise it points you to python.org. |
-   | 2. Environment | Creates `python_env` next to the script. It is private to this app, so your other Python setups, Anaconda included, are not touched. On later runs it is reused. |
-   | 3. PyTorch | Asks for a **GPU** or **CPU-only** build. The default is GPU if this PC has an NVIDIA card (picked after 30 s). A GPU build also runs on PCs without a GPU, just larger. A CPU build is smaller but never uses a GPU. |
-   | 4. Libraries | Installs numpy, Pillow, scipy, scikit-image, readlif, transformers, accelerate and PyInstaller, then checks they all import and prints the versions. |
-   | 5. Build | Builds `dist\Myelination\Myelination.exe` and copies your `wrap_pipeline_settings.json` in, if there is one. |
+   | 1. Python | Looks for Python 3.12, 3.13, 3.11, 3.10 or 3.14 (with tkinter), in that order. If there's none, it offers to install Python 3.12 using *winget* (Windows' built-in installer); otherwise it points you to python.org. |
+   | 2. Environment | Creates the `python_env` folder next to the script. This is a private copy of Python just for this app, so your other Python setups, including Anaconda, aren't touched. Later runs reuse it. |
+   | 3. PyTorch | Asks whether you want the **GPU** or **CPU-only** version. If the computer has an NVIDIA graphics card, GPU is the default (chosen automatically after 30 seconds). The GPU version still works on computers without a GPU, it's just bigger. The CPU version is smaller but can never use a GPU. |
+   | 4. Libraries | Installs numpy, Pillow, scipy, scikit-image, readlif, transformers, accelerate and PyInstaller (the tool that builds the `.exe`), checks they all load, and prints their versions. |
+   | 5. Build | Builds `dist\Myelination\Myelination.exe`, and copies in your `wrap_pipeline_settings.json` if you have one. |
 
-3. The first run takes 15–40 minutes, mostly downloading PyTorch; later runs only rebuild the app. Keep the **whole `dist\Myelination` folder together**, because the `.exe` needs the `_internal` folder beside it. Copy it anywhere, and make a desktop shortcut to `Myelination.exe`.
+3. The first run takes 15–40 minutes, mostly downloading PyTorch. Later runs only rebuild the app. Keep the **whole `dist\Myelination` folder together**, because the `.exe` needs the `_internal` folder beside it. You can copy the folder anywhere and make a desktop shortcut to `Myelination.exe`.
 
-| Command | Does |
+| Command | What it does |
 |---|---|
-| `build_app.bat` | Install whatever is missing, then build. |
+| `build_app.bat` | Install anything missing, then build. |
 | `build_app.bat setup` | Install the libraries only, without building the `.exe`. `Run_Myelination.bat` then uses them. |
 | `build_app.bat clean` | Delete `python_env`, reinstall everything from scratch (newest versions), then build. |
 
 **Settings at the top of `build_app.bat`**
-- `TORCH_CUDA`: which CUDA build of PyTorch a GPU build uses: `cu126` for older NVIDIA drivers, `cu128` (default), or `cu130` for the newest.
-- `PACKAGES`: the other libraries. To keep a library at a version that worked, write it with the version, e.g. `transformers==X.Y.Z`, then run `build_app.bat clean`.
+- `TORCH_CUDA`: which GPU version of PyTorch to install: `cu126` for older NVIDIA drivers, `cu128` (the default), or `cu130` for the newest. (CUDA is NVIDIA's system for running calculations on its graphics cards.)
+- `PACKAGES`: the other libraries. To lock a library to a version you know works, write the version in, e.g. `transformers==X.Y.Z`, then run `build_app.bat clean`.
 
-### Double-click launcher (no `.exe`)
+### Double-click launcher (without the `.exe`)
 
-`Run_Myelination.bat`, next to `Myelination.py`, opens the settings window as `python Myelination.py` would. It uses `python_env` if `build_app.bat` has made one (`build_app.bat setup` is enough); otherwise it uses the Python on PATH. For a desktop icon, right-click it, then choose *Send to* › *Desktop (create shortcut)*. Unlike the `.exe`, it always runs your current `Myelination.py`.
+`Run_Myelination.bat`, in the same folder as `Myelination.py`, opens the settings window just like `python Myelination.py`. It uses `python_env` if `build_app.bat` has made one (`build_app.bat setup` is enough); otherwise it uses whatever Python is installed. For a desktop icon, right-click it and choose *Send to* › *Desktop (create shortcut)*. Unlike the `.exe`, it always runs your latest `Myelination.py`.
 
-### How the packaged app behaves
+### How the app version behaves
 
-- It opens the same settings window, and the console window alongside it shows the progress.
+- It opens the same settings window, with a console window next to it showing progress.
 - Settings are saved in `wrap_pipeline_settings.json` **next to `Myelination.exe`**.
-- The command-line options work the same: `Myelination.exe --headless --mode none --nuclei`.
-- Backbone models are still downloaded from Hugging Face the first time a new backbone is used, and cached in your user folder. Trained models in your Model folder need no download.
-- Fiji is not bundled; the nuclei count uses the Fiji set on the Nuclei tab, as before.
+- The command-line options work the same way: `Myelination.exe --headless --mode none --nuclei`.
+- Backbone models are still downloaded from Hugging Face the first time you use a new one, then kept in your user folder. Models you've trained, in your Model folder, don't need downloading.
+- Fiji isn't included; nuclei counting uses the Fiji set on the Nuclei tab, as before.
 - To use a backbone family other than ViT, ConvNeXt, ResNet or DINOv2, add `--collect-submodules transformers.models.<family>` to `build_app.bat` and rebuild.
-- A GPU build uses the GPU only on PCs with a recent enough NVIDIA driver; otherwise it runs on the CPU. You can also set *Device* to `cpu`.
-- Rebuild after every change to `Myelination.py`; the `.exe` does not read the `.py` file.
-- If the `.exe` closes immediately, open a command prompt in its folder and run `Myelination.exe`, to keep the error on screen.
-- `python_env` is only needed for building. Keep it so rebuilds are fast, or delete it to free several GB.
+- The GPU version only uses the GPU on computers with a recent enough NVIDIA driver; otherwise it runs on the CPU. You can also set *Device* to `cpu`.
+- **Rebuild after every change to `Myelination.py`.** The `.exe` contains its own copy and doesn't read the `.py` file.
+- If the `.exe` closes straight away, open a command prompt in its folder and run `Myelination.exe` from there, so the error message stays on screen.
+- `python_env` is only needed for building. Keep it so rebuilds are quick, or delete it to free several GB.
+
+---
+
+## 14. Glossary
+
+| Term | Plain meaning |
+|---|---|
+| **Aggregation rule** | How a pillar's mark on each slice is turned into one final mark. |
+| **Backbone** | A ready-made image model, already trained on millions of everyday photos, that we fine-tune for our task. |
+| **Batch** | A group of crops the model processes together in one go. |
+| **Channel** | One stain imaged on its own: pillar, mbp (myelin) or nuclei. |
+| **Checkpoint** | A saved snapshot of the model partway through training. |
+| **Class** | One of the four wrap marks, 0 to 3. |
+| **Confusion matrix** | A table of true class (rows) against the model's class (columns), showing which classes get mixed up. |
+| **Crop** | A small square picture cut out around one pillar. |
+| **CPU / GPU** | The computer's main processor / its graphics card. Training and scoring are much faster on a GPU. |
+| **CUDA** | NVIDIA's system for running calculations on its graphics cards. torch needs a "CUDA build" to use a GPU. |
+| **Debris** | Large bright objects that aren't pillars, such as whole cells or dust. |
+| **Denominator** | The bottom of a fraction: here, the number of pillars a percentage is worked out over. |
+| **Eccentricity** | How stretched a shape is: 0 is a perfect circle, close to 1 is a long thin line. |
+| **Epoch** | One complete pass of training through all the labelled crops. |
+| **Fiji** | A free scientific image-analysis program (a version of ImageJ). |
+| **Headless** | Running without any windows, using saved settings. |
+| **Hold-out / test set** | Labelled crops kept aside and never trained on, used to check the model on unseen data. |
+| **Inferred site** | A grid position where no pillar was seen, filled in because the grid says one belongs there. |
+| **Label** | The mark (0–3) you give a crop in the labelling window. |
+| **Lattice** | The regular grid the pillars sit on. |
+| **Learning rate** | How big a correction the model makes each time it learns from a mistake. |
+| **LIF file** | Leica's microscope file format; holds many z-stacks and channels. |
+| **MBP** | Myelin basic protein; staining it makes the myelin glow. |
+| **MIP** | Maximum intensity projection: squashing a stack of slices into one picture by keeping the brightest value at each pixel. |
+| **Model** | The program that learns from your labels and then marks new crops. |
+| **Myelin** | The fatty coating oligodendrocytes wrap around nerve fibres (here, around pillars). |
+| **Off-lattice** | A blob found between grid points; usually dirt or a mistake. |
+| **Otsu's threshold** | A standard method that automatically picks the brightness cut-off between objects and background. |
+| **Percentile** | A ranking: the 99th percentile is brighter than 99% of the pixels. |
+| **Pitch** | The distance from one pillar to the next, in pixels. |
+| **QC** | Quality control: the check images to look at to make sure things worked. |
+| **QWK** | Quadratic weighted kappa: an agreement score for ordered marks, from 0 (guessing) to 1 (perfect), punishing big mistakes more. |
+| **ROI** | Region of interest: an outline drawn around one object (here, a nucleus) in Fiji. |
+| **Series** | One field of view (one place on the plate) inside a LIF file. |
+| **Site** | A place on the grid where a pillar is or should be. |
+| **Slice** | One picture at one depth in a z-stack. |
+| **StarDist** | A ready-trained tool that finds cell nuclei in images. |
+| **Training** | Showing the model labelled examples until its marks match yours. |
+| **Z-stack** | A pile of slices taken at different depths through the sample. |
