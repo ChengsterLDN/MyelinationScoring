@@ -1,9 +1,11 @@
-"""
-Stage 3: fine-tune an image classifier on per-pillar wrap
-scores (0-3).
+"""STAGE 3: TRAIN A NEW MODEL
 
-Splits by series, weights the loss by class frequency, uses exact dihedral augmentation, and
-selects the best epoch by quadratic-weighted kappa.
+Teaches an image model to give the 0 to 3 wrap scores, using the labels from
+stage 2. Some series are kept aside to test it, and the version of the model
+that agrees best with those labels is kept.
+
+Saves in MODEL_DIR: the model, preproc.json (how its crops were cut) and
+confusion_matrix.csv.
 """
 
 from __future__ import annotations
@@ -32,20 +34,24 @@ from wrap_common import DihedralTransform
 NUM_LABELS = config.NUM_LABELS
 
 
+# LOADING CROPS
+
 class CropDataset(TorchDataset):
-    """Paths only; images are decoded on demand."""
+    """The labelled crops. Images are only loaded when needed."""
 
     def __init__(self, root: Path, rows: list[dict], augment: bool, seed: int = 0):
+        """Store the list of crops and set up random flips if wanted."""
         self.root = root
         self.rows = rows
-        # Random dihedral transform for training, none for evaluation
+        # Turn and mirror training crops only, not test crops
         self.aug = DihedralTransform(np.random.default_rng(seed)) if augment else None
 
     def __len__(self) -> int:
+        """Number of crops."""
         return len(self.rows)
 
     def __getitem__(self, i: int) -> dict:
-        # Load one crop from disk and apply augmentation if enabled
+        """Load one crop and its label."""
         row = self.rows[i]
         img = Image.open(self.root / row["filepath"]).convert("RGB")
         if self.aug is not None:
@@ -54,19 +60,23 @@ class CropDataset(TorchDataset):
 
 
 def make_collator(processor):
-    """Batch function: run the backbone's image processor and attach labels."""
+    """Return a function that turns a list of crops into a batch."""
     def collate(batch):
+        """Prepare the images for the model and attach the labels."""
         enc = processor(images=[b["image"] for b in batch], return_tensors="pt")
         enc["labels"] = torch.tensor([b["label"] for b in batch], dtype=torch.long)
         return enc
     return collate
 
 
+# SPLITTING AND SCORING
+
 def split_by_group(rows: list[dict], group_key: str, holdout_frac: float, seed: int):
-    """Assign whole groups (series by default) to train or eval."""
+    """Split the crops into training and test sets.
+    Whole groups (normally series) are kept together, so the test is fair."""
     groups = sorted({r[group_key] for r in rows})
 
-    # With a single series, fall back to splitting by site
+    # With only one series, split by site instead
     if len(groups) < 2:
         print(f"! Only one distinct '{group_key}' - falling back to site-level "
               f"grouping. Eval will overstate cross-series performance.")
@@ -79,7 +89,6 @@ def split_by_group(rows: list[dict], group_key: str, holdout_frac: float, seed: 
     n_hold = max(1, int(round(len(groups) * holdout_frac)))
     hold = {groups[i] for i in order[:n_hold]}
 
-    # Partition rows by group membership
     train = [r for r in rows if r[group_key] not in hold]
     ev = [r for r in rows if r[group_key] in hold]
     print(f"Split on '{group_key}': {len(groups) - n_hold} train groups, "
@@ -88,17 +97,18 @@ def split_by_group(rows: list[dict], group_key: str, holdout_frac: float, seed: 
 
 
 def quadratic_weighted_kappa(y_true, y_pred, n_classes=NUM_LABELS) -> float:
-    """Agreement metric for ordinal labels: large errors cost more."""
-    # Observed confusion matrix
+    """Agreement between true and predicted scores.
+    1 is perfect, 0 is chance. Large errors count more than small ones."""
+    # Actual results: true class against predicted class
     O = np.zeros((n_classes, n_classes))
     for t, p in zip(y_true, y_pred):
         O[t, p] += 1
 
-    # Quadratic disagreement weights, 0 on the diagonal
+    # Penalty for each kind of mistake
     w = np.array([[(i - j) ** 2 for j in range(n_classes)]
                   for i in range(n_classes)]) / (n_classes - 1) ** 2
 
-    # Expected matrix under chance, scaled to the same total
+    # Results expected by chance
     E = np.outer(np.bincount(y_true, minlength=n_classes),
                  np.bincount(y_pred, minlength=n_classes)).astype(float)
     E *= O.sum() / max(E.sum(), 1e-9)
@@ -108,7 +118,7 @@ def quadratic_weighted_kappa(y_true, y_pred, n_classes=NUM_LABELS) -> float:
 
 
 def compute_metrics(eval_pred):
-    """Metrics reported by the Trainer at each evaluation."""
+    """Work out the scores reported after each epoch."""
     logits, labels = eval_pred
     preds = np.argmax(logits, axis=1)
     return {
@@ -119,29 +129,31 @@ def compute_metrics(eval_pred):
     }
 
 
+# TRAINING
+
 class WeightedTrainer(Trainer):
-    """HF Trainer with a class-weighted cross-entropy loss."""
+    """The standard trainer, with mistakes on rare classes counting more."""
 
     def __init__(self, *args, class_weights=None, **kwargs):
+        """Store the weight of each class."""
         super().__init__(*args, **kwargs)
         self.class_weights = class_weights
 
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
-        # Take the labels out so the model doesn't compute its own loss
+        """Work out the error, using the class weights."""
+        # Remove the labels so the model does not work out its own loss
         labels = inputs.pop("labels")
         outputs = model(**inputs)
-        # Move weights to the same device as the logits
         weights = (self.class_weights.to(outputs.logits.device)
                    if self.class_weights is not None else None)
         loss = nn.CrossEntropyLoss(weight=weights)(
             outputs.logits.view(-1, NUM_LABELS), labels.view(-1))
-        # Put labels back for the Trainer's evaluation loop
         inputs["labels"] = labels
         return (loss, outputs) if return_outputs else loss
 
 
 def main() -> None:
-    # --- command-line overrides; defaults from config.py ---
+    """Load the labels, train the model, test it and save it."""
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--crops", type=Path, default=config.CROPS_DIR)
     p.add_argument("--out", type=Path, default=config.MODEL_DIR)
@@ -176,18 +188,17 @@ def main() -> None:
     print("Distribution: " + "  ".join(
         f"{k}={dist.get(k, 0)} ({config.CLASS_NAMES[k]})" for k in range(NUM_LABELS)))
 
-    # Warn about under-represented classes
+    # Warn if a class has few examples
     thin = [k for k in range(NUM_LABELS) if dist.get(k, 0) < 20]
     if thin:
         print(f"! Classes {thin} have <20 examples - the model will be unreliable "
               f"on them. Label more before trusting counts for those classes.")
 
-    # Group-level train/eval split
     train_rows, eval_rows = split_by_group(rows, args.group_key,
                                            args.holdout_frac, args.seed)
     print(f"Train: {len(train_rows)}  |  Eval: {len(eval_rows)}")
 
-    # Pretrained backbone with a fresh 4-class head
+    # Load the pretrained model with a new 4-class output
     processor = AutoImageProcessor.from_pretrained(args.backbone)
     model = AutoModelForImageClassification.from_pretrained(
         args.backbone,
@@ -197,7 +208,7 @@ def main() -> None:
         label2id={v: k for k, v in config.CLASS_NAMES.items()},
     ).to(device)
 
-    # Inverse-frequency class weights (empty classes treated as 1)
+    # Rare classes get a higher weight
     class_weights = None
     if config.CLASS_WEIGHTS and not args.no_class_weights:
         counts = np.array([max(dist.get(i, 0), 1) for i in range(NUM_LABELS)], float)
@@ -205,7 +216,7 @@ def main() -> None:
         class_weights = torch.tensor(w, dtype=torch.float)
         print(f"Class weights: {np.round(w, 3).tolist()}")
 
-    # Evaluate and checkpoint each epoch; keep the best by qwk
+    # Test after every epoch and keep the version with the best qwk
     training_args = TrainingArguments(
         output_dir=str(args.out),
         per_device_train_batch_size=args.batch_size,
@@ -236,12 +247,11 @@ def main() -> None:
         class_weights=class_weights,
     )
 
-    # Train, then save the best model and its processor
     trainer.train()
     trainer.save_model(str(args.out))
     processor.save_pretrained(str(args.out))
 
-    # Carry the crop geometry with the weights so scoring cannot drift.
+    # Keep the crop settings with the model
     src_pre = args.crops / "preproc.json"
     if src_pre.exists():
         shutil.copy(src_pre, args.out / "preproc.json")
@@ -249,12 +259,12 @@ def main() -> None:
         print("! No preproc.json in the crops directory - score_series will "
               "fall back to config defaults, which may not match these crops.")
 
-    # Final metrics on the held-out set
+    # Final scores on the test set
     print("\nFinal eval:")
     for k, v in trainer.evaluate().items():
         print(f"  {k}: {v:.4f}" if isinstance(v, float) else f"  {k}: {v}")
 
-    # Confusion matrix on the held-out set
+    # Confusion matrix on the test set
     pred = trainer.predict(CropDataset(args.crops, eval_rows, False))
     yp = np.argmax(pred.predictions, axis=1)
     yt = pred.label_ids.astype(int)

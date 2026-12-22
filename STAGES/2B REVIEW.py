@@ -1,9 +1,12 @@
-"""
-Re-open already-labelled crops, filtered, to audit and correct
+"""STAGE 2B: REVIEW LABELS
 
-    python -m review_labels --class 2 3 [--source from_mask]
-                            [--series Dose10-1] [--shuffle]
+Reopens crops that already have a label so they can be checked and corrected.
+The crops can be filtered by class, site type or series.
 
+  python "2B REVIEW.py" --class 2 3 --series Dose10-1 --shuffle
+
+Uses the window from stage 2, imported under the name label_crops, so a copy
+of "2 LABEL.py" named label_crops.py must be in the same folder.
 """
 
 from __future__ import annotations
@@ -20,7 +23,7 @@ from label_crops import Labeller
 
 
 def parse_args() -> argparse.Namespace:
-    """Filters for which labelled crops to review."""
+    """Read the command-line options that choose which crops to review."""
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--crops", type=Path, default=config.CROPS_DIR)
@@ -41,9 +44,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    """Filter the labelled crops, open the window, then report what changed."""
     args = parse_args()
 
-    # Both the manifest and existing labels are needed
     manifest_path = args.crops / "manifest.csv"
     labels_path = args.crops / "labels.csv"
     if not labels_path.exists():
@@ -58,8 +61,7 @@ def main() -> None:
     if not labels:
         raise SystemExit(f"{labels_path} is empty - nothing to review")
 
-    # Rows the manifest doesn't know about (labels from an older run) still
-    # need to survive the rewrite, so carry them as metadata.
+    # Keep labels from older runs that are not in the manifest
     known = {r["filepath"] for r in all_rows}
     for fp in labels:
         if fp not in known:
@@ -77,7 +79,6 @@ def main() -> None:
     if args.series:
         rows = [r for r in rows if r.get("series", "") in set(args.series)]
 
-    # Nothing matched: print what does exist to help pick a filter
     if not rows:
         print("Nothing matches that filter. Labels currently on file:")
         by_class = Counter(labels.values())
@@ -88,11 +89,10 @@ def main() -> None:
         print(f"  sources: {dict(by_source)}")
         return
 
-    # Remember what each crop came in as, so the GUI can flag edits.
+    # Remember the original labels, so changes can be shown
     for r in rows:
         r["_original_label"] = labels[r["filepath"]]
 
-    # Optional random order
     if args.shuffle:
         rng = np.random.default_rng(args.seed)
         rows = [rows[i] for i in rng.permutation(len(rows))]
@@ -112,7 +112,7 @@ def main() -> None:
     print("  in: " + "  ".join(
         f"{k}={before.get(k, 0)}" for k in range(config.NUM_LABELS) if before.get(k)))
 
-    # Open the labelling GUI on the filtered rows, from the first one
+    # Open the window
     app = Labeller(args.crops, rows, labels_path, all_rows=all_rows,
                    start_at_unlabelled=False,
                    title=f"Review - {scope}")

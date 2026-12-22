@@ -1,10 +1,18 @@
-"""
-Stage 4: score every pillar on every slice, aggregate over z, and count.
+"""STAGE 4: SCORE
 
-Writes to RESULTS_DIR: sites/, per_slice/, per_pillar/ (every aggregation rule side by side), qc/ overlays, per_stack_counts.csv, per_series_counts.csv and directory_summary.csv. 
-Counts are reported for both "detected" and "all" (incl. inferred) denominators. 
+Uses the trained model to score every pillar on every slice, combines the
+slices into one score per pillar, and counts the results. 4B SCORE does the
+same and also scores a combined picture of each pillar.
 
-Note: "max" can only push counts up; compare with consec2.
+Saves in the output folder:
+  directory_summary.csv     main results, one row per series plus a total
+  per_series_counts.csv     the same in more detail
+  per_stack_counts.csv      counts on each slice
+  per_pillar/, per_slice/   score of every pillar, overall and on each slice
+  sites/                    every site
+  qc/                       images with a coloured ring round each pillar
+
+The "max" rule can only push scores up, so compare it with "consec2".
 """
 
 from __future__ import annotations
@@ -26,19 +34,23 @@ from wrap_common import (
     site_table_rows, write_csv,
 )
 
+
+# SETTINGS
+
 NUM_LABELS = config.NUM_LABELS
 CLASS_NAMES = config.CLASS_NAMES
-# Ways of collapsing per-slice predictions into one class per pillar
+# Rules for combining slices into one score
 AGG_RULES = ["max", "consec2", "consec3", "meanprob", "q90"]
-# Ring colour per predicted class in the QC overlay
+# Ring colour for each class
 CLASS_COLOURS = {0: (90, 90, 90), 1: (60, 140, 255),
                  2: (255, 190, 40), 3: (60, 220, 90)}
 
 
+# COMBINING SLICES INTO ONE SCORE
 
 def _consec(preds: np.ndarray, k: int) -> int:
-    """Highest class held for k consecutive slices."""
-    # Try classes from highest down; return the first sustained for k slices
+    """Highest class reached on k slices in a row."""
+    # Try the highest class first
     for c in range(NUM_LABELS - 1, 0, -1):
         run = 0
         for p in preds:
@@ -48,7 +60,7 @@ def _consec(preds: np.ndarray, k: int) -> int:
     return 0
 
 
-# Each rule takes (per-slice preds, per-slice probs) for one site
+# Each rule takes the classes (pr) and probabilities (pb) of one pillar
 AGG_FUNCS = {
     "max":      lambda pr, pb: int(pr.max()),                       # best slice
     "consec2":  lambda pr, pb: _consec(pr, 2),                      # held 2 slices
@@ -59,30 +71,30 @@ AGG_FUNCS = {
 
 
 def counts_of(classes) -> dict[int, int]:
-    """Number of sites in each class (zeros included)."""
+    """Count how many pillars are in each class."""
     c = Counter(int(v) for v in classes)
     return {k: c.get(k, 0) for k in range(NUM_LABELS)}
 
-# Inference
+
+# SCORING
 
 @torch.no_grad()
 def score_field(model, processor, field8, all_xy, pitch, geo, device, batch_size):
-    """(n_sites, 4) probability array for one slice."""
+    """Score every pillar on one slice.
+    Returns the probability of each class for each pillar."""
     out = np.zeros((len(all_xy), NUM_LABELS), dtype=np.float32)
-    # Process sites in batches
     for start in range(0, len(all_xy), batch_size):
         idxs = range(start, min(start + batch_size, len(all_xy)))
-        # Build crops with the model's own geometry
         crops = [build_crop(field8, all_xy, i, pitch, **geo) for i in idxs]
         enc = processor(images=crops, return_tensors="pt").to(device)
         logits = model(**enc).logits
-        # Softmax -> probabilities, back to numpy
         out[start:start + len(crops)] = torch.softmax(logits, -1).float().cpu().numpy()
     return out
 
 
 def qc_overlay(field8, table, classes, path: Path, pitch: float) -> None:
-    """Field image with a coloured ring on each site, sized to the pillar."""
+    """Save the image with a ring round each pillar, coloured by its score.
+    Thick rings are inferred or off the grid."""
     img = Image.merge("RGB", [Image.fromarray(field8)] * 3)
     draw = ImageDraw.Draw(img)
     r = max(4.0, pitch * config.PILLAR_R_FRAC * 1.35)
@@ -93,8 +105,11 @@ def qc_overlay(field8, table, classes, path: Path, pitch: float) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     img.save(path)
 
+
+# MAIN
+
 def main() -> None:
-    # --- command-line overrides; defaults from config.py ---
+    """Score every series and save the results."""
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", type=Path, default=config.ROOT_DIR)
     p.add_argument("--model", type=Path, default=config.MODEL_DIR)
@@ -107,7 +122,7 @@ def main() -> None:
     p.add_argument("--device", default=None)
     args = p.parse_args()
 
-    # Crop geometry saved with the model (fallback: config)
+    # Use the crop settings the model was trained with
     pre_path = args.model / "preproc.json"
     if pre_path.exists():
         pre = json.loads(pre_path.read_text())
@@ -118,13 +133,12 @@ def main() -> None:
         print("! No preproc.json with the model - using config defaults. If the "
               "crops were made with different settings, scores will be wrong.")
 
-    # Split into build_crop kwargs and the z-smoothing setting
     geo = {k: pre[k] for k in
            ("context_pitches", "out_size", "pillar_r_frac", "slide_at_edges")
            if k in pre}
     z_smooth = pre.get("z_smooth", config.Z_SMOOTH)
 
-    # z-range: config default, overridden by "--z-range lo:hi"
+    # Slice range from config.py, unless --z-range is given
     z_range = config.Z_RANGE
     if args.z_range:
         lo, hi = args.z_range.split(":")
@@ -133,7 +147,7 @@ def main() -> None:
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}   Model: {args.model}   Aggregation: {args.agg}")
 
-    # Load trained model in eval mode
+    # LOAD THE MODEL
     processor = AutoImageProcessor.from_pretrained(args.model)
     model = AutoModelForImageClassification.from_pretrained(args.model).to(device).eval()
 
@@ -141,7 +155,8 @@ def main() -> None:
     series_rows: list[dict] = []  # one row per series/stack
 
     for series in discover_series(args.root):
-        # Load slices and build this stack's site registry
+        # Load the slices and sites.
+        # Uses every slice in the mbp folder, so keep one stack per folder.
         refs = list_slices(series.mbp_dir)
         shape = image_shape(refs)
         table = build_site_table(series.coords(), shape)
@@ -152,11 +167,11 @@ def main() -> None:
 
         all_xy = table.xy
         pitch = table.lattice.pitch
-        # probs[slice, site, class]
+        # Probabilities, indexed by slice, site and class
         probs = np.zeros((len(sel_z), len(table), NUM_LABELS), dtype=np.float32)
         last_field = None
 
-        # Score every site on every selected slice
+        # SCORE EVERY SLICE
         for n, zi in enumerate(sel_z):
             field8 = normalise(load_slice_smoothed(refs, zi, z_smooth))
             probs[n] = score_field(model, processor, field8, all_xy, pitch,
@@ -165,11 +180,11 @@ def main() -> None:
             print(f"    z={zi:>3}  ({n + 1}/{len(sel_z)})", end="\r")
         print(" " * 40, end="\r")
 
-        # Most likely class per slice per site
+        # Most likely class for each pillar on each slice
         preds = probs.argmax(axis=2)
         src = [s.source for s in table.sites]
 
-        #  per-slice detail 
+        # SAVE THE SCORES FOR EACH SLICE
         write_csv(args.out / "per_slice" / f"{series.name}.csv", [
             {"site_id": sid, "source": src[sid], "slice_idx": zi,
              "slice_key": refs[zi].key, "pred": int(preds[n, sid]),
@@ -177,7 +192,7 @@ def main() -> None:
             for n, zi in enumerate(sel_z) for sid in range(len(table))
         ])
 
-        # Class counts per slice, for both denominators
+        # Count the classes on each slice, for detected sites and for all sites
         det = table.detected_mask
         for n, zi in enumerate(sel_z):
             c_all = counts_of(preds[n])
@@ -188,12 +203,13 @@ def main() -> None:
                 **{f"all_class_{k}": c_all[k] for k in range(NUM_LABELS)},
             })
 
-        # aggregate over z, every rule 
+        # COMBINE THE SLICES
+        # Work out every rule
         agg = {rule: np.array([fn(preds[:, s], probs[:, s, :])
                                for s in range(len(table))], dtype=int)
                for rule, fn in AGG_FUNCS.items()}
 
-        # One row per pillar with every rule's result
+        # One row per pillar, with the score under every rule
         write_csv(args.out / "per_pillar" / f"{series.name}.csv", [
             {"site_id": s.site_id, "x": s.x, "y": s.y, "source": s.source,
              "grid_i": s.grid_i, "grid_j": s.grid_j, "n_slices": len(sel_z),
@@ -202,12 +218,12 @@ def main() -> None:
             for s in table.sites
         ])
 
-        # QC overlay coloured by the chosen rule
+        # Save the check image
         if config.WRITE_QC_OVERLAY and last_field is not None:
             qc_overlay(last_field, table, agg[args.agg],
                        args.out / "qc" / f"{series.name}.png", pitch)
 
-        # Headline counts under the chosen rule and denominator
+        # COUNT THE PILLARS IN EACH CLASS
         c_det = counts_of(agg[args.agg][det])
         c_all = counts_of(agg[args.agg])
         n_det, n_all = int(det.sum()), len(table)
@@ -232,7 +248,6 @@ def main() -> None:
             **{f"det_class_{k}": c_det[k] for k in range(NUM_LABELS)},
             **{f"all_class_{k}": c_all[k] for k in range(NUM_LABELS)},
         }
-        # Add counts under every other rule for comparison
         for rule in AGG_RULES:
             if rule != args.agg:
                 c = counts_of(agg[rule][det] if args.denominator == "detected"
@@ -243,7 +258,7 @@ def main() -> None:
         print(f"  [{args.agg}, {args.denominator}] " +
               "  ".join(f"{CLASS_NAMES[k]}={base[k]}" for k in range(NUM_LABELS)))
 
-        # Warn if max and consec2 disagree on >10% of pillars (single-slice misfires)
+        # Warn if consec2 gives a different score for more than 10% of pillars
         c2 = counts_of(agg["consec2"][det] if args.denominator == "detected"
                        else agg["consec2"])
         drift = sum(abs(base[k] - c2[k]) for k in range(NUM_LABELS)) / 2
@@ -251,11 +266,11 @@ def main() -> None:
             print(f"  ! max and consec2 disagree on ~{int(drift)} pillars "
                   f"({100 * drift / n_base:.0f}%) - likely single-slice misfires")
 
-    # Write per-slice and per-series tables
+    # SAVE THE TABLES
     write_csv(args.out / "per_stack_counts.csv", stack_rows)
     write_csv(args.out / "per_series_counts.csv", series_rows)
 
-    # --- TOTAL row summed over all series ---
+    # TOTAL OVER ALL SERIES
     total = {"series": "TOTAL", "agg_rule": args.agg,
              "denominator": args.denominator}
     for k in ("n_detected", "n_inferred", "n_off_lattice", "n_all_sites", "n_slices"):
@@ -268,7 +283,7 @@ def main() -> None:
         total[f"pct_class_{k}"] = round(
             100 * total[f"class_{k}_{CLASS_NAMES[k]}"] / max(n_base, 1), 2)
 
-    # Compact summary: selected columns, one row per series + TOTAL
+    # Main results table
     cols = (["series", "n_detected", "n_inferred", "n_off_lattice", "n_all_sites",
              "n_slices", "agg_rule", "denominator"] +
             [f"class_{k}_{CLASS_NAMES[k]}" for k in range(NUM_LABELS)] +
@@ -277,7 +292,7 @@ def main() -> None:
               [{k: r.get(k, "") for k in cols} for r in series_rows] +
               [{k: total.get(k, "") for k in cols}])
 
-    # Console table of the same
+    # Print the same table
     print(f"\n{'series':<30}{'sites':>7}" +
           "".join(f"{CLASS_NAMES[k]:>14}" for k in range(NUM_LABELS)))
     for r in series_rows + [total]:

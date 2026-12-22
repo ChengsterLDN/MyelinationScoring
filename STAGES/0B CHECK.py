@@ -1,9 +1,14 @@
-"""
-Checking the sites produced from PIL_DET
-Writes to RESULTS_DIR/site_check: sites/<series>.csv, <series>.png (first
-slice with sites ringed: grey = detected, blue = off-lattice, red =
-inferred) and site_check.csv (one row per stack). Red rings on empty gel
-mean the lattice fit is extrapolating.
+"""STAGE 0B: CHECK THE SITES
+
+Draws the sites from stage 0 on the MBP images so the grid fit can be checked.
+Run it before cropping. Many red rings over empty areas mean the grid has been
+extended too far.
+
+Saves in RESULTS_DIR/site_check:
+  <series>.png        middle slice with rings: grey = detected,
+                      blue = off the grid, red = inferred
+  sites/<series>.csv  every site
+  site_check.csv      one row per stack, with the grid fit
 """
 
 from __future__ import annotations
@@ -20,24 +25,23 @@ from wrap_common import (
     normalise, select_slices, site_table_rows, write_csv,
 )
 
-# Ring colour (RGB) and line width for each site source
+# Ring colour and line width for each site type
 RING = {"detected": ((160, 160, 160), 2),
         "off_lattice": ((70, 150, 255), 5),
         "inferred": ((255, 70, 70), 5)}
 
 
 def main() -> None:
-    # --- command-line overrides for the input root and output folder ---
+    """Draw and save the check image and site list for every series."""
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", type=Path, default=config.ROOT_DIR)
     p.add_argument("--out", type=Path, default=None)
     args = p.parse_args()
 
-    # Default output folder sits inside RESULTS_DIR
     out = args.out or (config.RESULTS_DIR / "site_check")
     out.mkdir(parents=True, exist_ok=True)
 
-    # Find every (series, stack) pair with both coords.json and an MBP stack
+    # Find the series to process
     series_list = discover_series(args.root)
     if not series_list:
         print(f"No series/stack found under {args.root} with both a "
@@ -47,29 +51,27 @@ def main() -> None:
 
     rows = []  # one summary row per series/stack
     for series in series_list:
-        # series.mbp_dir can hold more than one stack's worth of files --
-        # mbp_stack_id picks out just the slices for THIS series/stack
+        # The folder may hold several stacks, so only load this one
         refs = list_slices(series.mbp_dir, series.mbp_stack_id)
         if not refs:
             print(f"  ! no mbp slices found for {series.name} in {series.mbp_dir} -- skipping")
             continue
 
-        # Build the site registry from the coords file and image size
+        # Get the sites and the slices in range
         shape = image_shape(refs)
         coords = series.coords()
         table = build_site_table(coords, shape)
         lat = table.lattice
         c = table.counts_by_source()
 
-        # Save the registry as CSV
         write_csv(out / "sites" / f"{series.name}.csv", site_table_rows(table))
 
-        # Pick the middle slice of the selected range as the overlay background
+        # Use the middle slice as the background
         sel = select_slices(refs)
         mid = sel[len(sel) // 2]
         field = normalise(load_slice(refs[mid]))
 
-        # Grey-scale -> RGB so coloured rings can be drawn on it
+        # Convert to colour so the rings can be drawn
         img = Image.merge("RGB", [Image.fromarray(field)] * 3)
         draw = ImageDraw.Draw(img)
 
@@ -79,12 +81,11 @@ def main() -> None:
             col, width = RING[s.source]
             draw.ellipse([s.x - r, s.y - r, s.x + r, s.y + r], outline=col, width=width)
 
-        # Save the overlay PNG
         img_path = out / f"{series.name}.png"
         img_path.parent.mkdir(parents=True, exist_ok=True)
         img.save(img_path)
 
-        # Record lattice-fit statistics for this stack
+        # Record the grid fit
         rows.append({
             "series": series.name,
             "image_w": shape[1], "image_h": shape[0],
@@ -101,7 +102,7 @@ def main() -> None:
             "note": table.lattice_note,
         })
 
-        # One-line console summary; flag rejected lattice fits
+        # Print a summary, noting any poor grid fit
         flag = "" if table.lattice_ok else "   <-- FIT REJECTED"
         print(f"{series.name:<30} {len(coords):>4} in file -> {len(table):>4} sites "
               f"({c['inferred']:>3} inferred, {c['off_lattice']:>2} off-lattice)  "

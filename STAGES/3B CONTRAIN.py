@@ -1,9 +1,14 @@
-"""
-Stage 3b: continue training an existing wrap classifier on a new batch of labelled crops.
+"""STAGE 3B: CONTINUE TRAINING A MODEL
 
-    python -m "3B CONTRAIN" --old-crops ./Crops_run1 --crops ./Crops_run2 \
-                             --model ./Model --out ./Model_v2
+Carries on training an existing model with a new batch of labelled crops.
+Include the old crops as well if you have them, so the model does not forget
+what it learned before. Results are reported for each batch separately.
 
+  python "3B CONTRAIN.py" --old-crops Crops_run1 --crops Crops_run2
+                          --model Model --out Model_v2
+
+Saves in the --out folder: the new model, preproc.json, a confusion matrix for
+each batch and train_manifest.json (a record of how it was trained).
 """
 
 from __future__ import annotations
@@ -24,18 +29,21 @@ from transformers import AutoModelForImageClassification
 
 import config
 
+
+# SETTINGS
+
 NUM_LABELS = config.NUM_LABELS
-# preproc.json keys that must match between model and crops
+# Crop settings that must match between the model and the crops
 GEOM_KEYS = ("context_pitches", "out_size", "pillar_r_frac", "slide_at_edges")
-# Filenames the stage-3 training script may be saved under
+# Names the stage 3 script may have
 TRAIN_MODULE_NAMES = ("train_wrap", "3_TRAIN", "3 TRAIN")
 
 
+# REUSING STAGE 3
+
 def load_train_module(explicit: Path | None):
-    """Import stage 3 so its dataset/split/metrics are reused, not copied.
-    Falls back to loading by file path, since '3 TRAIN.py' is not a legal
-    module name."""
-    # Normal import first, unless a path was given explicitly
+    """Load the stage 3 script so its functions can be reused.
+    "3 TRAIN.py" has a space in its name, so it is loaded by file path."""
     if explicit is None:
         try:
             return __import__("train_wrap")
@@ -56,14 +64,12 @@ def load_train_module(explicit: Path | None):
         "path or pass --train-module '3 TRAIN.py'.")
 
 
-# ---------------------------------------------------------------------------
-# Labels from two crop directories
-# ---------------------------------------------------------------------------
+# READING THE CROP SETS
 
 def read_rows(crops: Path, tag: str) -> list[dict]:
-    """labels.csv from one crop set, with absolute filepaths (so one dataset
-    can span two folders) and series prefixed by the batch tag (so names
-    can't collide and eval can be reported per batch)."""
+    """Read labels.csv from one crops folder.
+    Uses full file paths and adds the batch name to each series, so two
+    batches can be combined without mixing them up."""
     labels_csv = crops / "labels.csv"
     if not labels_csv.exists():
         raise SystemExit(f"! no labels at {labels_csv}")
@@ -76,7 +82,6 @@ def read_rows(crops: Path, tag: str) -> list[dict]:
         p = (crops / r["filepath"]).resolve()
         if not p.exists():
             continue
-        # Copy and rewrite path, series and batch tag
         r = dict(r)
         r["filepath"] = str(p)
         r["series"] = f"{tag}:{r.get('series', 'unknown')}"
@@ -85,7 +90,6 @@ def read_rows(crops: Path, tag: str) -> list[dict]:
     if not out:
         raise SystemExit(f"! no usable rows in {labels_csv}")
 
-    # Report class distribution for this batch
     dist = Counter(int(r["label"]) for r in out)
     print(f"  {tag}: {len(out)} crops   " + "  ".join(
         f"{config.CLASS_NAMES[k]}={dist.get(k, 0)}" for k in range(NUM_LABELS)))
@@ -93,19 +97,18 @@ def read_rows(crops: Path, tag: str) -> list[dict]:
 
 
 def read_preproc(path: Path) -> dict | None:
-    """preproc.json from a crops or model folder, or None if absent."""
+    """Read preproc.json from a folder, or return None if it is missing."""
     f = path / "preproc.json"
     return json.loads(f.read_text()) if f.exists() else None
 
 
 def check_geometry(model_pre: dict | None, crops_pre: dict | None, tag: str,
                     allow: bool) -> None:
-    """Stop if the crops were cut with different geometry from the model."""
+    """Stop if the crops were cut differently from the model's own crops."""
     if model_pre is None or crops_pre is None:
         print(f"! no preproc.json for {tag} - cannot verify the crop geometry matches "
               f"the model's. Continuing blind.")
         return
-    # Collect every geometry key whose value differs
     diff = {k: (model_pre.get(k), crops_pre.get(k)) for k in GEOM_KEYS
             if k in model_pre and k in crops_pre and model_pre[k] != crops_pre[k]}
     if not diff:
@@ -120,28 +123,25 @@ def check_geometry(model_pre: dict | None, crops_pre: dict | None, tag: str,
 
 
 def write_merged(rows: list[dict], out_dir: Path, preproc: dict | None) -> None:
-    """Write a merged labels.csv that train_wrap can read as-is (absolute
-    filepaths, so no images are copied)."""
+    """Save both batches as one labels.csv, for training from scratch."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Union of all column names across both batches
+    # Use every column found in either batch
     fields = sorted({k for r in rows for k in r})
     with open(out_dir / "labels.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
         w.writerows(rows)
-    # Carry geometry along too
+    # Save the crop settings too
     if preproc is not None:
         (out_dir / "preproc.json").write_text(json.dumps(preproc, indent=2))
     print(f"Merged {len(rows)} rows -> {out_dir / 'labels.csv'}")
     print(f"Now: python -m train_wrap --crops {out_dir} --out <new model dir>")
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
+# MAIN
 
 def main() -> None:
-    # --- command-line options ---
+    """Load both batches, continue training, and compare before and after."""
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--crops", type=Path, default=config.CROPS_DIR,
                    help="the NEW crop set to add")
@@ -171,10 +171,10 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=config.TRAIN_SEED)
     args = p.parse_args()
 
-    # Reuse stage 3's dataset, split, metrics and trainer
+    # Reuse the functions from stage 3
     tw = load_train_module(args.train_module)
 
-    # --- crop sets -----------------------------------------------------------
+    # LOAD THE CROPS
     print("Crop sets:")
     batches = {"new": read_rows(args.crops, "new")}
     if args.old_crops:
@@ -184,7 +184,7 @@ def main() -> None:
               "first batch taught the model is free to drift, and there is no old "
               "held-out data here to detect it.")
 
-    # Verify both crop sets match the model's geometry
+    # Check the crops were cut like the model's own crops
     model_pre = read_preproc(args.model)
     check_geometry(model_pre, read_preproc(args.crops), "new",
                    args.allow_preproc_mismatch)
@@ -192,7 +192,7 @@ def main() -> None:
         check_geometry(model_pre, read_preproc(args.old_crops), "old",
                        args.allow_preproc_mismatch)
 
-    # Merge-only mode: write the union and exit
+    # Only write the merged labels, if asked
     all_rows = [r for rows in batches.values() for r in rows]
     if args.write_merged:
         write_merged(all_rows, args.write_merged,
@@ -201,9 +201,8 @@ def main() -> None:
     if args.out is None:
         raise SystemExit("! --out is required (unless --write-merged)")
 
-    # --- split each batch on its own series ---------------------------------
-    # splitting the pool as one would let a batch with more series dominate
-    # eval, and would make per-batch metrics depend on the draw
+    # SPLIT INTO TRAINING AND TEST SETS
+    # Each batch is split separately, so both are tested
     train_rows: list[dict] = []
     eval_rows: dict[str, list[dict]] = {}
     for tag, rows in batches.items():
@@ -215,15 +214,14 @@ def main() -> None:
     print(f"\nTrain: {len(train_rows)}  |  Eval: " +
           "  ".join(f"{k}={len(v)}" for k, v in eval_rows.items()))
 
-    # Warn about thin classes in the combined training set
+    # Warn if a class has few examples
     dist = Counter(int(r["label"]) for r in train_rows)
     thin = [k for k in range(NUM_LABELS) if dist.get(k, 0) < 20]
     if thin:
         print(f"! Classes {thin} have <20 training examples in the union - the model "
               f"will stay unreliable on them however long this runs.")
 
-    # --- model ---------------------------------------------------------------
-    # Warm start from the existing model (not the backbone)
+    # LOAD THE MODEL
     device = "cuda" if torch.cuda.is_available() else "cpu"
     processor = AutoImageProcessor.from_pretrained(args.model)
     model = AutoModelForImageClassification.from_pretrained(args.model).to(device)
@@ -232,7 +230,7 @@ def main() -> None:
                          f"{NUM_LABELS} - this is not the same task")
     print(f"Device: {device}   Continuing from: {args.model}")
 
-    # Optionally freeze embeddings + the first N encoder blocks
+    # Lock the first layers, if asked
     if args.freeze_layers > 0:
         base = getattr(model, model.base_model_prefix, None)
         layers = getattr(getattr(base, "encoder", None), "layer", None)
@@ -248,7 +246,7 @@ def main() -> None:
             print(f"  froze embeddings + first {args.freeze_layers} blocks "
                   f"({n_train / 1e6:.1f}M params still training)")
 
-    # Inverse-frequency class weights from the combined training set
+    # Rare classes get a higher weight
     class_weights = None
     if config.CLASS_WEIGHTS and not args.no_class_weights:
         counts = np.array([max(dist.get(i, 0), 1) for i in range(NUM_LABELS)], float)
@@ -256,7 +254,7 @@ def main() -> None:
         class_weights = torch.tensor(w, dtype=torch.float)
         print(f"Class weights (union): {np.round(w, 3).tolist()}")
 
-    # Same training setup as stage 3, with a lower learning rate
+    # Same setup as stage 3, with a lower learning rate
     training_args = TrainingArguments(
         output_dir=str(args.out),
         per_device_train_batch_size=args.batch_size,
@@ -277,7 +275,6 @@ def main() -> None:
         seed=args.seed,
     )
 
-    # Paths are absolute, so the dataset root is just "."
     trainer = tw.WeightedTrainer(
         model=model,
         args=training_args,
@@ -291,11 +288,11 @@ def main() -> None:
     )
 
     def per_batch_eval(tag: str) -> dict:
-        """Metrics for each crop set separately - the pooled number can hide
-        a collapse on one of them."""
+        """Test the model on each batch separately.
+        A combined score could hide a drop on one of them."""
         report = {}
         for name, rows in eval_rows.items():
-            # Predict on this batch's held-out rows
+            # Score the test crops
             pred = trainer.predict(tw.CropDataset(Path("."), rows, False))
             yp = np.argmax(pred.predictions, axis=1)
             yt = pred.label_ids.astype(int)
@@ -316,7 +313,7 @@ def main() -> None:
                            fmt="%d", delimiter=",")
         return report
 
-    # Baseline metrics with the unchanged model
+    # TEST BEFORE TRAINING
     print("\nBefore training:")
     before = per_batch_eval("before")
     if args.eval_only:
@@ -327,15 +324,15 @@ def main() -> None:
 
     trainer.train()
 
-    # Metrics after training
+    # TEST AFTER TRAINING
     print("\nAfter training:")
     args.out.mkdir(parents=True, exist_ok=True)
     after = per_batch_eval("after")
 
-    # --- save ----------------------------------------------------------------
+    # SAVE THE MODEL
     trainer.save_model(str(args.out))
     processor.save_pretrained(str(args.out))
-    # Copy geometry from the new crops, else from the parent model
+    # Copy the crop settings from the new crops, or from the old model
     src_pre = (args.crops / "preproc.json" if (args.crops / "preproc.json").exists()
                else args.model / "preproc.json")
     if src_pre.exists():
@@ -344,7 +341,7 @@ def main() -> None:
         print("! no preproc.json to carry forward - score_series will fall back to "
               "config defaults, which may not match these crops.")
 
-    # Provenance record: parent, data, hyperparameters, before/after metrics
+    # Record how the model was trained
     (args.out / "train_manifest.json").write_text(json.dumps({
         "parent_model": str(args.model),
         "new_crops": str(args.crops),
@@ -365,7 +362,7 @@ def main() -> None:
         "metrics_after": after,
     }, indent=2))
 
-    # qwk change per batch; flag forgetting on the old batch
+    # Compare before and after, and warn if the old batch got worse
     print("\nqwk, before -> after:")
     for name in eval_rows:
         d = after[name]["qwk"] - before[name]["qwk"]
