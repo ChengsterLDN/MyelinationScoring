@@ -6,6 +6,7 @@ wrap_pipeline.py -- the whole myelin wrap-scoring pipeline in one file.
     python wrap_pipeline.py --headless           last saved settings, no window
     python wrap_pipeline.py --headless --mode score
     python wrap_pipeline.py --headless --mode none --nuclei     nuclei count only
+    python wrap_pipeline.py --headless --mode score --qa        score, then quality check
 
 Stages, in order:
 
@@ -13,8 +14,10 @@ Stages, in order:
     0  Pillar detection    -> RESULTS_DIR/pillar_detection/<series>/<stack>_coords.json
     then ONE of
     TRAIN   1 Crops -> 2 Label (GUI) -> 3 Train (fresh) | 3B Continue training
-            (optionally followed by 4 Score with the new model)
+            (optionally followed by 4 Score with the new model, then 5)
     SCORE   4 Score (per-slice + per-site MIP)
+            5 Quality check: you score a small random sample by hand and it is
+              compared with the model (Myelination_QA.py) -> RESULTS_DIR/qa/
     NONE    (no myelin stages - only A / 0 / N as ticked)
     then, if ticked
     N  Nuclei count        nuclei/*.png -> one MIP per stack -> Fiji + StarDist
@@ -104,6 +107,8 @@ DEFAULTS: dict = {
     "RUN_TRAIN": True,
     "TRAIN_KIND": "fresh",           # "fresh" | "continue"
     "SCORE_AFTER_TRAIN": False,
+    "RUN_SCORE": True,               # score mode; off = quality check on existing scores
+    "RUN_QA": True,                  # after scoring
     "RUN_NUCLEI": False,
 
     # --- paths ---------------------------------------------------------------
@@ -190,6 +195,12 @@ DEFAULTS: dict = {
     "MIP_SCALE": 0.7,
     "MIP_GLOBAL_NORM": False,
     "MIP_QC": 12,
+
+    # --- quality check (5) ---------------------------------------------------
+    "QA_SAMPLE_PCT": 1.0,            # % of the scored pillars to score by hand
+    "QA_MIN_PILLARS": 1,             # but never fewer than this
+    "QA_ALERT_PCT": 10.0,            # alert when this % or more of them differ
+    "QA_SEED": 0,                    # change it to draw a different sample
 
     # --- nuclei count (N) ----------------------------------------------------
     "FIJI_PATH": "",                 # ImageJ-win64.exe (or Fiji.app folder)
@@ -2625,6 +2636,7 @@ def run_score() -> None:
 
     stack_rows: list[dict] = []
     series_rows: list[dict] = []
+    scored: dict[str, dict] = {}
     for series in series_list:
         # only THIS stack's slices - an mbp folder can hold several stacks
         refs = list_slices(series.mbp_dir, series.mbp_stack_id)
@@ -2741,6 +2753,8 @@ def run_score() -> None:
                 c = counts_of(agg[rule][keep])
                 row.update({f"alt_{rule}_class_{k}": c[k] for k in range(NUM_LABELS)})
         series_rows.append(row)
+        scored[series.name] = {"mbp_dir": str(Path(series.mbp_dir).resolve()),
+                               "mbp_stack_id": series.mbp_stack_id, "pitch": float(pitch)}
 
         print(f"  [{agg_rule}, {denominator}] " +
               "  ".join(f"{CLASS_NAMES[k]}={base[k]}" for k in range(NUM_LABELS)))
@@ -2762,6 +2776,13 @@ def run_score() -> None:
 
     write_csv(out / "per_stack_counts.csv", stack_rows)
     write_csv(out / "per_series_counts.csv", series_rows)
+    # lets the quality check cut exactly the same crops again
+    (out / "score_run.json").write_text(json.dumps({
+        "model": str(model_dir), "geometry": geo, "z_smooth": z_smooth,
+        "mip": {"enabled": use_mip, "proj": config.MIP_PROJ, "topk": config.MIP_TOPK,
+                "dull": config.MIP_DULL, "gamma": config.MIP_GAMMA, "scale": config.MIP_SCALE,
+                "global_norm": bool(config.MIP_GLOBAL_NORM)},
+        "series": scored}, indent=2))
 
     total = {"series": "TOTAL", "agg_rule": agg_rule, "denominator": denominator,
              "mip_proj": config.MIP_PROJ if use_mip else "off",
@@ -2794,6 +2815,34 @@ def run_score() -> None:
               "".join(f"{r[f'class_{k}_{CLASS_NAMES[k]}']:>14}" for k in range(NUM_LABELS)) +
               f"{r.get('n_mip_upgraded', ''):>9}")
     print(f"\nResults -> {out}")
+
+
+# =============================================================================
+# STAGE 5 -- QUALITY CHECK  (Myelination_QA.py)
+# =============================================================================
+
+def run_quality_check() -> None:
+    """Stage 5: the user scores a random sample; compare it with the model's."""
+    try:
+        import Myelination_QA
+    except ModuleNotFoundError as e:
+        if e.name != "Myelination_QA":
+            raise
+        raise PipelineError("Myelination_QA.py is missing - keep it in the same folder as "
+                            "Myelination.py (and rebuild the .exe if you use one)")
+    Myelination_QA.run_qa(sys.modules[__name__])
+
+
+def qa_setting_errors(v: dict) -> list[str]:
+    """Problems with the quality-check settings."""
+    errors = []
+    if not 0 < float(v.get("QA_SAMPLE_PCT") or 0) <= 100:
+        errors.append("Quality check: the sample must be above 0% and at most 100%.")
+    if not 0 < float(v.get("QA_ALERT_PCT") or 0) <= 100:
+        errors.append("Quality check: the alert level must be above 0% and at most 100%.")
+    if int(v.get("QA_SEED") or 0) < 0:
+        errors.append("Quality check: the sample number must be zero or greater.")
+    return errors
 
 
 # =============================================================================
@@ -3249,12 +3298,19 @@ def validate_plan(v: dict) -> tuple[list[str], list[str]]:
                 and model is not None and (model / "config.json").exists()):
             warnings.append(f"A model already exists in {model} and will be overwritten.")
 
-    scoring = v.get("MODE") == "score"
+    scoring = v.get("MODE") == "score" and v.get("RUN_SCORE", True)
     score_needed = scoring or (train and v.get("SCORE_AFTER_TRAIN") and v.get("RUN_TRAIN"))
     if scoring and (model is None or not (model / "config.json").exists()):
         errors.append(f"Scoring needs a trained model in the Model folder ({model}).")
     if score_needed and v.get("AGG_RULE") == "maxmip" and not v.get("MIP_ENABLED"):
         warnings.append("Rule 'maxmip' with the MIP pass off gives the same counts as 'max'.")
+
+    if v.get("RUN_QA") and (score_needed or v.get("MODE") == "score"):
+        errors += qa_setting_errors(v)
+        if not score_needed and results is not None and \
+                not (results / "per_series_counts.csv").exists():
+            errors.append(f"The quality check needs scoring results, and there are none in "
+                          f"{results}. Tick scoring as well.")
 
     if v.get("RUN_NUCLEI"):
         try:
@@ -3298,8 +3354,13 @@ def build_plan() -> list[tuple[str, callable]]:
             eval_only = config.TRAIN_KIND == "continue" and config.CT_EVAL_ONLY
             if config.SCORE_AFTER_TRAIN and not eval_only:
                 stages.append(("Scoring", run_score))
+                if config.RUN_QA:
+                    stages.append(("Quality check", run_quality_check))
     elif config.MODE == "score":
-        stages.append(("Scoring", run_score))
+        if config.RUN_SCORE:
+            stages.append(("Scoring", run_score))
+        if config.RUN_QA:
+            stages.append(("Quality check", run_quality_check))
     # last, so a Fiji problem never blocks the myelin stages
     if config.RUN_NUCLEI:
         stages.append(("Nuclei count", run_nuclei_count))
@@ -3451,6 +3512,15 @@ FIELDS = [
     ("Scoring", "MIP_GLOBAL_NORM", "MIP shared normalisation", "bool",
      "keeps a 2nd copy of the stack in RAM", None),
     ("Scoring", "MIP_QC", "MIP QC images per series", "int", "0 = off", None),
+
+    ("Quality check", "QA_SAMPLE_PCT", "Sample size (% of pillars)", "float",
+     "how many of the scored pillars you score by hand", None),
+    ("Quality check", "QA_MIN_PILLARS", "Minimum pillars", "int",
+     "used when the percentage gives fewer; 30 or more makes the check far more reliable", None),
+    ("Quality check", "QA_ALERT_PCT", "Alert level (% different)", "float",
+     "warn when you and the computer disagree on this share of the sample or more", None),
+    ("Quality check", "QA_SEED", "Sample number", "int",
+     "change it to draw a different set of pillars", None),
 
     ("Nuclei", "FIJI_PATH", "Fiji", "file",
      "ImageJ-win64.exe, or the Fiji.app folder; needs StarDist + CSBDeep", None),
@@ -3624,13 +3694,20 @@ class SettingsWindow:
         ttk.Checkbutton(self.train_frame, text="4. Then score every series with the new model",
                         variable=self._var("SCORE_AFTER_TRAIN", "bool", tk.BooleanVar)).grid(
             row=4, column=0, sticky="w", pady=(4, 0))
+        qa = self._var("RUN_QA", "bool", tk.BooleanVar)      # shared by both modes
+        qa_text = "5. Quality check: score a small sample yourself and compare"
+        ttk.Checkbutton(self.train_frame, text=qa_text + "  (needs 4)", variable=qa).grid(
+            row=5, column=0, sticky="w", pady=(4, 0))
 
         # --- score -----------------------------------------------------------------
         self.score_frame = ttk.LabelFrame(f, text="Score", padding=8)
         self.score_frame.grid(row=3, column=0, sticky="we", pady=4)
-        ttk.Label(self.score_frame, text="4. Score every series under Root with the model in "
-                                         "the Model folder.\n    Rule, MIP and device options "
-                                         "are on the Scoring tab.").grid(row=0, column=0, sticky="w")
+        ttk.Checkbutton(self.score_frame, text="4. Score every series under Root with the model "
+                                               "in the Model folder  (options on the Scoring tab)",
+                        variable=self._var("RUN_SCORE", "bool", tk.BooleanVar)).grid(
+            row=0, column=0, sticky="w")
+        ttk.Checkbutton(self.score_frame, text=qa_text + "  (untick 4 to check existing scores)",
+                        variable=qa).grid(row=1, column=0, sticky="w", pady=(4, 0))
 
         ttk.Label(f, style="Help.TLabel",
                   text=f"Settings are saved to {self.settings_path.name} on Run. "
@@ -3765,6 +3842,9 @@ def main() -> None:
                    help="override the saved mode (none = only extraction/detection/nuclei)")
     p.add_argument("--nuclei", action="store_true",
                    help="also run the nuclei count (stage N) this time")
+    p.add_argument("--qa", action="store_true",
+                   help="run the quality check after scoring; needs someone at the screen, "
+                        "so --headless leaves it out unless this is given")
     p.add_argument("--settings", type=Path, default=SETTINGS_PATH,
                    help="settings JSON (default: next to this script)")
     args = p.parse_args()
@@ -3774,10 +3854,17 @@ def main() -> None:
         values["MODE"] = args.mode
     if args.nuclei:
         values["RUN_NUCLEI"] = True
+    if args.qa:
+        values["RUN_QA"] = True
 
     if args.headless or tk is None:
         if tk is None and not args.headless:
             print("tkinter is not available - running headless with saved settings.")
+        if values["RUN_QA"] and not args.qa:
+            values["RUN_QA"] = False
+            if values["MODE"] == "score":
+                print("Quality check left out (it needs someone at the screen). Add --qa, or "
+                      "run Myelination_QA.py afterwards.")
         errors, warnings = validate_plan(values)
         for w in warnings:
             print(f"! {w}")
