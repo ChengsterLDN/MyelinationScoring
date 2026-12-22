@@ -1,13 +1,5 @@
 #!/usr/bin/env python
 """
-wrap_pipeline.py -- the whole myelin wrap-scoring pipeline in one file.
-
-    python wrap_pipeline.py                      settings window, then run
-    python wrap_pipeline.py --headless           last saved settings, no window
-    python wrap_pipeline.py --headless --mode score
-    python wrap_pipeline.py --headless --mode none --nuclei     nuclei count only
-    python wrap_pipeline.py --headless --mode score --qa        score, then quality check
-
 Stages, in order:
 
     A  LIF extraction      .lif -> ROOT_DIR/<lif name>/<series>/{nuclei,mbp,pillar}/*.png
@@ -31,6 +23,8 @@ Settings live in wrap_pipeline_settings.json next to this file and replace
 config.py. torch / transformers / readlif are only imported by the stages
 that need them.
 """
+
+# Claude Sonnet used to help merge stages python scripts into one script for the purpose of building an executable application out of it
 
 from __future__ import annotations
 
