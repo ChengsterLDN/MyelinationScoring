@@ -3,7 +3,8 @@ setlocal
 rem ==========================================================================
 rem  build_app.bat - installs everything and builds Myelination.exe
 rem
-rem  Put this file next to Myelination.py and double-click it. It will:
+rem  Put this file next to Myelination.py and Myelination_QA.py and
+rem  double-click it. It will:
 rem    1. find Python 3.10-3.14 (and offer to install Python 3.12 if none)
 rem    2. create a private Python environment, python_env, next to this file
 rem    3. install PyTorch (GPU or CPU build)
@@ -33,6 +34,7 @@ set "PY=%ENV_DIR%\Scripts\python.exe"
 set "MODE=%~1"
 
 if not exist "Myelination.py" goto :no_script
+if not exist "Myelination_QA.py" goto :no_qa
 
 if /i "%MODE%"=="clean" if exist "%ENV_DIR%" (
     echo Deleting the old python_env...
@@ -169,6 +171,11 @@ exit /b 0
 rem ---- problems ------------------------------------------------------------------
 :no_script
 echo Myelination.py is not in this folder - put build_app.bat next to it.
+goto :fail
+
+:no_qa
+echo Myelination_QA.py is not in this folder - the app needs it for the quality
+echo check. Put it next to Myelination.py.
 goto :fail
 
 :no_python
