@@ -1,10 +1,14 @@
-"""
-DETECT PILLARS 
+"""STAGE 0: PILLAR DETECTION
 
-For every "pillar" folder under ROOT_DIR, each stack (files grouped by stripping "_z<n>") gets <stack>_grid_mask.png (uniform disks on the fitted lattice), <stack>_coords.json (site positions, types, fit), a raw mask and optional QC / focus-stack images. 
-Slices are judged individually by how many pillar-sized round blobs they contain; unusable slices are dropped. 
-Missing lattice sites are filled as "inferred"; off-lattice blobs are discarded.
-Edge sites are kept while <= PILLAR_EDGE_MAX_CUT_FRAC of the disk is cut off.
+Finds the pillars in every pillar stack under ROOT_DIR and fits a regular grid
+to them. Grid positions with no visible pillar are filled in as "inferred".
+
+Saves for each stack, in PILLAR_DETECT_DIR/<series>:
+  <stack>_coords.json      position and type of every site, plus the grid fit
+  <stack>_mask.png         the pillars that were actually seen
+  <stack>_grid_mask.png    a disk at every grid position
+  <stack>_qc.png           check image with every site circled (optional)
+  <stack>_focus_stack.png  each pillar taken from its best slice (optional)
 """
 
 from __future__ import annotations
@@ -27,86 +31,79 @@ import config
 
 
 def cfg(name: str, default):
-    """config.<name> if it exists, else default (so newer settings don't
-    require editing config.py)."""
+    """Return a setting from config.py, or the default if it is not there."""
     return getattr(config, name, default)
 
-# Filename parsing / stack grouping
 
+# FILENAMES AND STACKS
 
-# Matches the z-index token so it can be stripped to recover the stack id,
-# e.g. "1_2_c2_yellow_z7_t0.png" -> stack id "1_2_c2_yellow_t0", z=7
+# The slice number in a filename, e.g. "_z7_"
 _Z_TOKEN_RE = re.compile(r"_z(\d+)(?=[_.])", re.IGNORECASE)
 
 
 def parse_z_stack_filename(filename: str):
-    """Return (stack_id, z_index) for one pillar-channel PNG, or None if
-    the filename has no recognisable '_z<n>' token."""
+    """Split a filename into (stack name, slice number).
+    Returns None if the name has no _z<number> in it."""
     match = _Z_TOKEN_RE.search(filename)
     if not match:
         return None
     z_index = int(match.group(1))
-    # Remove the z token and ".png" to get the stack id
+    # The rest of the name, without .png, is the stack name
     stack_id = filename[: match.start()] + filename[match.end():]
     stack_id = re.sub(r"\.png$", "", stack_id, flags=re.IGNORECASE)
     return stack_id, z_index
 
 
 def find_pillar_folders(root_dir: Path) -> list[Path]:
-    """Recursively find every folder literally named PILLAR_DIRNAME."""
+    """Find every pillar folder under root_dir, at any depth."""
     name = config.PILLAR_DIRNAME.lower()
     return sorted(p for p in root_dir.rglob("*") if p.is_dir() and p.name.lower() == name)
 
 
 def group_into_stacks(pillar_dir: Path):
-    """Group every PNG in pillar_dir into {stack_id: [(z_index, path), ...]},
-    sorted by z. Returns (stacks, skipped_filenames)."""
+    """Group the PNGs in a folder by stack, with slices in z order.
+    Returns the stacks and the names of any files that were ignored."""
     stacks: dict[str, list[tuple[int, Path]]] = {}
     skipped = []
     for png_path in sorted(pillar_dir.glob("*.png")):
         parsed = parse_z_stack_filename(png_path.name)
-        # Files with no z token are reported and ignored
+        # Ignore files with no slice number
         if parsed is None:
             skipped.append(png_path.name)
             continue
         stack_id, z_index = parsed
         stacks.setdefault(stack_id, []).append((z_index, png_path))
-    # Order each stack's slices by z
     for slices in stacks.values():
         slices.sort(key=lambda t: t[0])
     return stacks, skipped
 
-# Loading, debris exclusion, normalisation
 
+# LOADING AND CLEANING SLICES
 
 def load_intensity(png_path: Path) -> np.ndarray:
-    """Load a PNG as one float32 intensity plane (per-pixel channel MAX, so
-    a coloured LUT isn't diluted by its empty channels)."""
+    """Load a PNG as one brightness value per pixel.
+    Takes the brightest colour channel, so coloured images are not dimmed."""
     arr = np.array(Image.open(png_path).convert("RGB"), dtype=np.float32)
     return arr.max(axis=-1)
 
 
 def find_debris_mask(intensity: np.ndarray, seed_percentile: float, min_area_frac: float,
                       dilate_px: int) -> np.ndarray:
-    """Mask of debris/cells: bright connected regions (top seed_percentile
-    of pixels) larger than min_area_frac of the frame -- far bigger than any
-    pillar -- dilated to cover their halo."""
-    # Candidate bright pixels (threshold at least 1)
+    """Mark large bright patches (cells, dust) so they can be ignored.
+    Each patch is widened to cover the glow around it."""
     seed_thresh = max(np.percentile(intensity, seed_percentile), 1.0)
     seed_mask = intensity >= seed_thresh
-    # Label 8-connected bright regions
     struct = ndi.generate_binary_structure(2, 2)
     labels, n = ndi.label(seed_mask, structure=struct)
     if n == 0:
         return np.zeros_like(seed_mask)
-    # Region sizes; keep only the large ones as debris
+    # Only large patches count as debris
     sizes = ndi.sum(seed_mask, labels, index=range(1, n + 1))
     min_area = min_area_frac * intensity.size
     debris_ids = [i + 1 for i, s in enumerate(sizes) if s >= min_area]
     if not debris_ids:
         return np.zeros_like(seed_mask)
     debris_mask = np.isin(labels, debris_ids)
-    # Grow to include the glow around each region
     if dilate_px > 0:
         debris_mask = ndi.binary_dilation(debris_mask, iterations=dilate_px)
     return debris_mask
@@ -114,29 +111,26 @@ def find_debris_mask(intensity: np.ndarray, seed_percentile: float, min_area_fra
 
 def normalize_slice(intensity: np.ndarray, bg_pct: float, ref_pct: float, min_scale: float,
                      debris_mask: np.ndarray | None = None) -> np.ndarray:
-    """Background-subtract and rescale by a percentile range (median/MAD
-    collapses to 0 on these images). Debris is excluded from the statistics
-    and set to -1 so it never reads as a pillar."""
-    # Statistics from non-debris pixels only
+    """Rescale a slice so background is about 0 and bright signal is about 1.
+    Debris is left out of the calculation and set to -1."""
+    # Leave debris out of the calculation
     valid = intensity[~debris_mask] if (debris_mask is not None and debris_mask.any()) else intensity
     bg = np.percentile(valid, bg_pct)
     ref = np.percentile(valid, ref_pct)
     scale = max(ref - bg, min_scale)
     norm = (intensity - bg) / scale
-    # Force debris strongly negative
     if debris_mask is not None:
         norm[debris_mask] = -1.0
     return norm
 
-# Per-slice pillar finding 
 
+# FINDING PILLARS IN A SLICE
 
 def find_slice_pillars(intensity: np.ndarray, debris_mask: np.ndarray, min_diameter_px: float,
                         max_diameter_px: float, max_eccentricity: float) -> list[dict]:
-    """Otsu-threshold ONE slice (debris excluded) and keep connected
-    components whose equivalent diameter is in range and which are round
-    enough to be a pillar."""
-    # Threshold computed from non-debris pixels
+    """Find round, pillar-sized blobs in one slice.
+    Uses Otsu's threshold to separate bright areas from background."""
+    # Leave debris out of the threshold
     valid = intensity[~debris_mask] if debris_mask.any() else intensity
     if valid.size == 0 or valid.max() <= valid.min():
         return []
@@ -144,7 +138,7 @@ def find_slice_pillars(intensity: np.ndarray, debris_mask: np.ndarray, min_diame
         thresh = filters.threshold_otsu(valid)
     except ValueError:
         return []
-    # Foreground = above threshold and not debris
+    # Bright areas that are not debris
     bright = (intensity >= thresh) & (~debris_mask)
     struct = ndi.generate_binary_structure(2, 2)
     # Close small gaps and fill holes so each pillar is one solid blob
@@ -168,33 +162,26 @@ def find_slice_pillars(intensity: np.ndarray, debris_mask: np.ndarray, min_diame
 
 def analyze_slice(intensity: np.ndarray, debris_mask: np.ndarray, min_diameter_px: float,
                    max_diameter_px: float, max_eccentricity: float) -> tuple[np.ndarray, list[dict], bool]:
-    """Try a slice as-is and inverted; keep whichever finds more valid
-    pillar blobs (this decides contrast polarity).
-
-    Returns (corrected_intensity, blobs_found, was_flipped).
-    """
-    # Blobs with original contrast
+    """Look for pillars in a slice as it is and with brightness inverted.
+    Keeps whichever finds more. Returns (slice, blobs, was_inverted)."""
     blobs_asis = find_slice_pillars(intensity, debris_mask, min_diameter_px, max_diameter_px,
                                      max_eccentricity)
-    # Blobs with inverted contrast
     flipped = float(intensity.max()) - intensity
     blobs_flipped = find_slice_pillars(flipped, debris_mask, min_diameter_px, max_diameter_px,
                                         max_eccentricity)
-    # Inverted wins only if strictly better
     if len(blobs_flipped) > len(blobs_asis):
         return flipped, blobs_flipped, True
     return intensity, blobs_asis, False
 
 
-# Lattice fit 
+# FITTING THE GRID
 
 def cluster_candidates(candidates: list[dict], radius_px: float) -> list[dict]:
-    """Merge detections of the same pillar from different slices (points
-    within radius_px, via union-find). Must run before the lattice fit, or
-    near-duplicate pairs corrupt the pitch estimate."""
+    """Merge sightings of the same pillar from different slices.
+    Must run before the grid fit, or the duplicates spoil the spacing."""
     if not candidates:
         return []
-    # All pairs of candidates closer than radius_px
+    # Pairs of sightings that are close together
     pts = np.array([(c["x"], c["y"]) for c in candidates])
     tree = cKDTree(pts)
     pairs = tree.query_pairs(r=radius_px)
@@ -202,28 +189,26 @@ def cluster_candidates(candidates: list[dict], radius_px: float) -> list[dict]:
     parent = list(range(n))
 
     def find(a: int) -> int:
-        """Root of a's cluster (with path compression)."""
+        """Return the group that item a belongs to."""
         while parent[a] != a:
             parent[a] = parent[parent[a]]
             a = parent[a]
         return a
 
     def union(a: int, b: int) -> None:
-        """Join the clusters of a and b."""
+        """Join the groups containing a and b."""
         ra, rb = find(a), find(b)
         if ra != rb:
             parent[ra] = rb
 
-    # Link every close pair
     for i, j in pairs:
         union(i, j)
 
-    # Collect candidates by cluster root
     groups: dict[int, list[dict]] = {}
     for i in range(n):
         groups.setdefault(find(i), []).append(candidates[i])
 
-    # One merged record per cluster: mean position, largest blob's details
+    # Average position, with other details from the largest sighting
     merged = []
     for group in groups.values():
         best = max(group, key=lambda c: c["diameter"])
@@ -238,21 +223,20 @@ def cluster_candidates(candidates: list[dict], radius_px: float) -> list[dict]:
 
 
 def estimate_lattice(centroids_xy: list[tuple[float, float]]) -> dict | None:
-    """Initial axis-aligned lattice estimate (pitch and phase in x and y
-    separately). Pitch from neighbour spacing; phase by circular mean of
-    positions modulo pitch. None if fewer than 6 points."""
+    """Make a first estimate of the grid spacing and offset in x and y.
+    Returns None if there are fewer than 6 points."""
     pts = np.asarray(centroids_xy, dtype=np.float64)
     if len(pts) < 6:
         return None
 
-    # Rough pitch = median nearest-neighbour distance
+    # Rough spacing: typical distance to the nearest neighbour
     tree = cKDTree(pts)
     dists, _ = tree.query(pts, k=2)
     rough_pitch = float(np.median(dists[:, 1]))
     if not np.isfinite(rough_pitch) or rough_pitch <= 0:
         return None
 
-    # Separate spacings for same-row pairs (x) and same-column pairs (y)
+    # Measure spacing along rows (x) and columns (y) separately
     x_gaps, y_gaps = [], []
     for i, j in tree.query_pairs(r=1.5 * rough_pitch):
         dx = abs(pts[j, 0] - pts[i, 0])
@@ -262,12 +246,13 @@ def estimate_lattice(centroids_xy: list[tuple[float, float]]) -> dict | None:
         if dx < 0.3 * rough_pitch and dy > 0.3 * rough_pitch:
             y_gaps.append(dy)
 
-    # Per-axis pitch, falling back to the rough value if too few pairs
+    # Use the rough spacing if there are too few pairs
     pitch_x = float(np.median(x_gaps)) if len(x_gaps) >= 5 else rough_pitch
     pitch_y = float(np.median(y_gaps)) if len(y_gaps) >= 5 else rough_pitch
 
     def circular_phase(vals: np.ndarray, pitch: float) -> float:
-        """Mean of vals modulo pitch, treating it as an angle (handles wrap)."""
+        """Average offset of the points within one grid spacing.
+        Treated as an angle, so values near 0 and near the pitch agree."""
         theta = 2 * np.pi * (vals % pitch) / pitch
         mean_angle = math.atan2(np.sin(theta).sum(), np.cos(theta).sum())
         return (mean_angle / (2 * np.pi) * pitch) % pitch
@@ -280,21 +265,18 @@ def estimate_lattice(centroids_xy: list[tuple[float, float]]) -> dict | None:
 def refine_lattice(centroids_xy: list[tuple[float, float]], lattice: dict,
                     off_lattice_frac: float, iters: int,
                     max_pitch_drift: float) -> tuple[dict, np.ndarray, float]:
-    """Iteratively re-fit pitch and phase by least squares on inliers only
-    (points within off_lattice_frac pitch of a site), so outliers don't pull
-    the grid. A step changing pitch by more than max_pitch_drift is rejected.
-
-    Returns (lattice, inlier_mask, rms_residual_px).
-    """
+    """Improve the grid fit using only points that lie close to it.
+    Stops if a step would change the spacing too much.
+    Returns (grid, which points fitted, average error in px)."""
     pts = np.asarray(centroids_xy, dtype=np.float64)
     lat = dict(lattice)
 
     def fit_state(lat: dict):
-        """Snap points to lat; return rows, cols, inlier mask, inlier RMS."""
+        """Match every point to its nearest grid position and measure the error."""
         px, py = lat["pitch_x"], lat["pitch_y"]
         cols = np.round((pts[:, 0] - lat["phase_x"]) / px)
         rows = np.round((pts[:, 1] - lat["phase_y"]) / py)
-        # Distance from each point to its nearest lattice site
+        # Distance from each point to its nearest grid site
         resid = np.hypot(pts[:, 0] - (lat["phase_x"] + cols * px),
                          pts[:, 1] - (lat["phase_y"] + rows * py))
         keep = resid <= off_lattice_frac * (px + py) / 2
@@ -307,13 +289,13 @@ def refine_lattice(centroids_xy: list[tuple[float, float]], lattice: dict,
         px, py = lat["pitch_x"], lat["pitch_y"]
         rows, cols, inliers, rms = fit_state(lat)
 
-        # Need enough inliers spanning at least 2 rows and 2 columns
+        # Needs 6 or more points over at least 2 rows and 2 columns
         if inliers.sum() < 6:
             break
         if len(np.unique(cols[inliers])) < 2 or len(np.unique(rows[inliers])) < 2:
             break
 
-        # Linear fit: x = pitch_x * col + offset, y = pitch_y * row + offset
+        # Fit straight lines: position = pitch * index + offset
         new_px, new_ox = np.polyfit(cols[inliers], pts[inliers, 0], 1)
         new_py, new_oy = np.polyfit(rows[inliers], pts[inliers, 1], 1)
         # Reject invalid or too-large pitch changes
@@ -323,7 +305,7 @@ def refine_lattice(centroids_xy: list[tuple[float, float]], lattice: dict,
                 abs(new_py - py) > max_pitch_drift * py):
             break
 
-        # Accept the new fit; stop once it no longer changes
+        # Accept the new fit, and stop once nothing changes
         cand = {"pitch_x": float(new_px), "pitch_y": float(new_py),
                 "phase_x": float(new_ox % new_px), "phase_y": float(new_oy % new_py)}
         if cand == lat:
@@ -335,14 +317,13 @@ def refine_lattice(centroids_xy: list[tuple[float, float]], lattice: dict,
 
 def snap_to_lattice(centroids_xy: list[tuple[float, float]], lattice: dict,
                      off_lattice_frac: float) -> list[dict]:
-    """Assign each centre to its nearest lattice (row, col) and flag whether
-    it is close enough to count as on-lattice."""
+    """Give each point its nearest grid row and column.
+    Also records whether it is close enough to count as on the grid."""
     px, py = lattice["pitch_x"], lattice["pitch_y"]
     ox, oy = lattice["phase_x"], lattice["phase_y"]
     avg_pitch = (px + py) / 2
     out = []
     for x, y in centroids_xy:
-        # Nearest grid indices and that site's position
         col = round((x - ox) / px)
         row = round((y - oy) / py)
         sx, sy = ox + col * px, oy + row * py
@@ -355,24 +336,25 @@ def snap_to_lattice(centroids_xy: list[tuple[float, float]], lattice: dict,
     return out
 
 
+# PILLARS AT THE IMAGE EDGE
+
 def segment_cut_fraction(d: float, r: float) -> float:
-    """Fraction of a disk of radius r lying beyond a straight line at
-    signed distance d from its centre (d > 0 = centre inside)."""
+    """Fraction of a disk of radius r cut off by a straight edge.
+    d is the distance from the centre to the edge (positive = inside)."""
     if r <= 0:
         return 0.0 if d >= 0 else 1.0
-    # Entirely inside / entirely outside
+    # Fully inside or fully outside
     if d >= r:
         return 0.0
     if d <= -r:
         return 1.0
-    # Circular-segment area divided by disk area
+    # Area cut off divided by the area of the disk
     return (r * r * math.acos(d / r) - d * math.sqrt(max(r * r - d * d, 0.0))) / (math.pi * r * r)
 
 
 def edge_centre_margin(r: float, max_cut_frac: float) -> float:
-    """How far inside the border a centre must sit so that at most
-    max_cut_frac of the disk is outside (0 at 0.5; negative above 0.5).
-    Solved by bisection."""
+    """How far inside the border a pillar centre must be so that no more than
+    max_cut_frac of the pillar is cut off. Found by repeated halving."""
     if max_cut_frac <= 0:
         return r
     if max_cut_frac >= 1:
@@ -389,15 +371,14 @@ def edge_centre_margin(r: float, max_cut_frac: float) -> float:
 
 def disk_cut_fraction(cx: float, cy: float, r: float,
                        image_shape: tuple[int, int], samples: int = 48) -> float:
-    """Fraction of a pillar's disk outside the image, estimated by sampling
-    (so corner sites cut by two edges are not double-counted)."""
+    """Fraction of a pillar that lies outside the image.
+    Estimated from sample points, so corners are handled correctly."""
     h, w = image_shape
     if r <= 0:
         return 0.0 if (0 <= cx <= w - 1 and 0 <= cy <= h - 1) else 1.0
-    # Fully inside: nothing cut
     if cx - r >= 0 and cy - r >= 0 and cx + r <= w - 1 and cy + r <= h - 1:
         return 0.0
-    # Sample grid over the disk's bounding box
+    # Test points spread over the pillar
     t = np.linspace(-r, r, samples)
     in_disk = (t[None, :] ** 2 + t[:, None] ** 2) <= r * r
     xs, ys = cx + t[None, :], cy + t[:, None]
@@ -405,14 +386,13 @@ def disk_cut_fraction(cx: float, cy: float, r: float,
     n = int(in_disk.sum())
     if n == 0:
         return 1.0
-    # 1 - (disk samples inside image / all disk samples)
     return float(1.0 - (in_disk & in_img).sum() / n)
 
 
 def lattice_index_range(lattice: dict, image_shape: tuple[int, int],
                          margin_px: float) -> tuple[int, int, int, int]:
-    """Row/col index range of sites whose centres are at least margin_px
-    inside the border (negative margin allows centres just outside)."""
+    """Range of grid rows and columns whose centres fall inside the image,
+    allowing for the given margin."""
     h, w = image_shape
     px, py = lattice["pitch_x"], lattice["pitch_y"]
     ox, oy = lattice["phase_x"], lattice["phase_y"]
@@ -427,21 +407,16 @@ def grid_extent(lattice: dict, image_shape: tuple[int, int],
                  detected_rc: list[tuple[int, int]], mode: str, pad_cells: int,
                  radius_px: float, max_cut_frac: float,
                  extend_to_edge: bool = True) -> tuple[int, int, int, int]:
-    """The (row, col) box to fill with sites.
-
-    mode="detections": bounding box of detected sites (+ pad_cells), grown
-    outward while the next row/col is clipped by the frame (extend_to_edge),
-    since half-cut edge pillars are usually missed by the detector.
-    mode="image": every lattice site in frame.
-    Always clipped to sites within max_cut_frac of the border.
-    """
-    # Largest admissible box given the edge-cut limit
+    """Decide which rows and columns of the grid to fill in.
+    "detections" covers the area where pillars were found, and can grow to
+    include pillars cut by the image edge. "image" covers the whole frame."""
+    # Largest box that fits in the image
     margin = edge_centre_margin(radius_px, max_cut_frac)
     img_r0, img_r1, img_c0, img_c1 = lattice_index_range(lattice, image_shape, margin)
     if mode == "image" or not detected_rc:
         return img_r0, img_r1, img_c0, img_c1
 
-    # Bounding box of detected sites, padded and clipped
+    # Box around the detected pillars
     rows = [r for r, _ in detected_rc]
     cols = [c for _, c in detected_rc]
     r0, r1 = max(min(rows) - pad_cells, img_r0), min(max(rows) + pad_cells, img_r1)
@@ -452,18 +427,18 @@ def grid_extent(lattice: dict, image_shape: tuple[int, int],
         ox, oy = lattice["phase_x"], lattice["phase_y"]
 
         def clipped_row(row: int, lo: int, hi: int) -> bool:
-            """True if any site in this row (cols lo..hi) is cut by the frame."""
+            """True if any site in this row is cut by the image edge."""
             sy = oy + row * py
             return any(disk_cut_fraction(ox + c * px, sy, radius_px, image_shape) > 0.0
                        for c in range(lo, hi + 1))
 
         def clipped_col(col: int, lo: int, hi: int) -> bool:
-            """True if any site in this column (rows lo..hi) is cut by the frame."""
+            """True if any site in this column is cut by the image edge."""
             sx = ox + col * px
             return any(disk_cut_fraction(sx, oy + r * py, radius_px, image_shape) > 0.0
                        for r in range(lo, hi + 1))
 
-        # Grow each side one cell at a time while the new rank is edge-clipped
+        # Add rows and columns while they are cut by the image edge
         while r0 - 1 >= img_r0 and clipped_row(r0 - 1, c0, c1):
             r0 -= 1
         while r1 + 1 <= img_r1 and clipped_row(r1 + 1, c0, c1):
@@ -476,18 +451,19 @@ def grid_extent(lattice: dict, image_shape: tuple[int, int],
     return r0, r1, c0, c1
 
 
+# INFERRED SITES AND GRID MASK
 
 def local_site_evidence(norm_stack: np.ndarray, x: float, y: float, radius_px: float,
                          vote_thresh: float, min_vote_fraction: float) -> bool:
-    """Is there signal at an inferred site? Each usable slice votes if the
-    mean of a small patch there exceeds vote_thresh; True if enough vote."""
+    """Check for signal at a position where no pillar was detected.
+    True if enough slices are bright there."""
     n_slices, h, w = norm_stack.shape
     # Square patch around (x, y), clipped to the image
     x0, x1 = max(0, int(x - radius_px)), min(w, int(x + radius_px) + 1)
     y0, y1 = max(0, int(y - radius_px)), min(h, int(y + radius_px) + 1)
     if x1 <= x0 or y1 <= y0:
         return False
-    # Patch mean per slice, then fraction of slices voting
+    # Count the slices where the area is bright enough
     patch = norm_stack[:, y0:y1, x0:x1].reshape(n_slices, -1)
     slice_means = patch.mean(axis=1)
     frac_voting = float((slice_means > vote_thresh).mean())
@@ -495,7 +471,7 @@ def local_site_evidence(norm_stack: np.ndarray, x: float, y: float, radius_px: f
 
 
 def build_grid_mask(image_shape: tuple[int, int], sites: list[dict], radius_px: float) -> np.ndarray:
-    """Binary mask: uniform filled circle at each site's lattice position."""
+    """Draw a filled disk at every grid position."""
     img = Image.new("L", (image_shape[1], image_shape[0]), 0)
     draw = ImageDraw.Draw(img)
     r = radius_px
@@ -505,16 +481,14 @@ def build_grid_mask(image_shape: tuple[int, int], sites: list[dict], radius_px: 
     return np.array(img)
 
 
-
-# QC overlay / focus stack / raw mask
-
+# CHECK IMAGES
 
 def write_qc_overlay(norm_stack: np.ndarray, pillars: list[dict], out_path: Path,
                       discarded: list[dict] | None = None) -> None:
-    """Max projection of usable slices with sites circled (red = detected,
-    yellow = inferred, smaller yellow = inferred with no local signal,
-    blue = off-lattice) and discarded candidates crossed in grey."""
-    # Contrast-stretched max projection as background
+    """Save the check image with every site circled.
+    Red = detected, yellow = inferred (smaller if there was no signal),
+    blue = off the grid, grey cross = discarded."""
+    # Background: brightest value of all the slices
     proj = norm_stack.max(axis=0)
     lo, hi = np.percentile(proj, [1, 99.5])
     scaled = np.clip((proj - lo) / max(hi - lo, 1e-6), 0, 1)
@@ -522,13 +496,12 @@ def write_qc_overlay(norm_stack: np.ndarray, pillars: list[dict], out_path: Path
     draw = ImageDraw.Draw(img)
     r = 6
     colors = {"detected": (255, 0, 0), "inferred": (255, 255, 0), "off_lattice": (0, 140, 255)}
-    # Circle every site
     for p in pillars:
         x, y = p["x"], p["y"]
         color = colors.get(p.get("site_type"), (255, 0, 0))
         rr = r if p.get("site_type") != "inferred" or p.get("has_local_evidence") else r - 2
         draw.ellipse([x - rr, y - rr, x + rr, y + rr], outline=color, width=2)
-    # Grey X on each discarded off-lattice candidate
+    # Grey cross on each discarded blob
     for c in discarded or []:
         x, y = c["x"], c["y"]
         grey = (150, 150, 150)
@@ -539,10 +512,10 @@ def write_qc_overlay(norm_stack: np.ndarray, pillars: list[dict], out_path: Path
 
 def build_focus_stack(norm_stack: np.ndarray, usable_z: list[int], pillars: list[dict],
                        default_radius_px: float) -> np.ndarray:
-    """Max projection background, with each grid site's disk repainted from
-    its own best-focus slice. Off-lattice entries are skipped."""
+    """Combine the slices into one image, taking each detected pillar from
+    the slice where it was measured best."""
     canvas = norm_stack.max(axis=0).copy()
-    # z value -> index into norm_stack
+    # Position of each slice in norm_stack
     z_to_idx = {z: i for i, z in enumerate(usable_z)}
     for p in pillars:
         if p.get("site_type") not in ("detected", "inferred"):
@@ -551,7 +524,6 @@ def build_focus_stack(norm_stack: np.ndarray, usable_z: list[int], pillars: list
         if z is None or z not in z_to_idx:
             continue
         idx = z_to_idx[z]
-        # Copy that slice's pixels over the pillar's disk
         r = p["radius_px"] if p.get("radius_px") else default_radius_px
         rr, cc = draw_disk((p["y"], p["x"]), r, shape=canvas.shape)
         canvas[rr, cc] = norm_stack[idx][rr, cc]
@@ -559,7 +531,7 @@ def build_focus_stack(norm_stack: np.ndarray, usable_z: list[int], pillars: list
 
 
 def save_scaled(img: np.ndarray, out_path: Path) -> None:
-    """Percentile-stretch a float image to 8-bit and save it."""
+    """Stretch the contrast of an image and save it as an 8-bit PNG."""
     lo, hi = np.percentile(img, [1, 99.5])
     scaled = np.clip((img - lo) / max(hi - lo, 1e-6), 0, 1)
     Image.fromarray((scaled * 255).astype(np.uint8)).save(out_path)
@@ -567,8 +539,7 @@ def save_scaled(img: np.ndarray, out_path: Path) -> None:
 
 def build_raw_mask(image_shape: tuple[int, int], usable_idx: list[int],
                     slice_blobs: list[list[dict]]) -> np.ndarray:
-    """Union of every valid blob from every usable slice (debugging aid;
-    grid_mask.png is the main output)."""
+    """Mark every blob found on the usable slices. Useful for checking."""
     mask = np.zeros(image_shape, dtype=bool)
     for i in usable_idx:
         for b in slice_blobs[i]:
@@ -577,16 +548,18 @@ def build_raw_mask(image_shape: tuple[int, int], usable_idx: list[int],
             mask[rr, cc] = True
     return mask
 
-# Per-stack processing
 
+# PROCESSING
 
 def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: Path,
                    series_name: str, pillar_dir: Path):
-    """Detect pillars, fit the lattice and write all outputs for one stack."""
+    """Run the whole detection on one stack and save its outputs.
+    Returns the output paths and the number of sites, or None if unusable."""
     if not slice_paths:
         return None
 
-    # --- load slices, skipping any whose shape doesn't match the first ---
+    # LOAD THE SLICES
+    # Skip any that are a different size from the first
     planes = []
     z_indices = []
     ref_shape = None
@@ -606,7 +579,7 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
         print(f"      ! no usable slices for stack '{stack_id}', skipping")
         return None
 
-    # --- debris mask per slice ---
+    # FIND DEBRIS
     debris_masks = [
         find_debris_mask(p, config.PILLAR_DEBRIS_SEED_PERCENTILE,
                           config.PILLAR_DEBRIS_MIN_AREA_FRAC, config.PILLAR_DEBRIS_DILATE_PX)
@@ -616,9 +589,7 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
     if debris_frac > 0:
         print(f"      debris/contamination excluded from {debris_frac * 100:.2f}% of frame on average")
 
-    # per-slice: decide polarity and find THIS slice's own candidate
-    # pillars, judged purely on the known physical size/shape -- no
-    # cross-slice statistics involved yet
+    # FIND PILLARS ON EACH SLICE
     corrected, slice_blobs, flipped_z = [], [], []
     for i, (plane, dmask) in enumerate(zip(planes, debris_masks)):
         fixed, blobs, was_flipped = analyze_slice(
@@ -629,7 +600,8 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
         if was_flipped:
             flipped_z.append(z_indices[i])
 
-    # --- usable slices: blob count >= fraction of the best slice ---
+    # CHOOSE THE USABLE SLICES
+    # A slice needs enough pillars compared with the best slice
     counts = [len(b) for b in slice_blobs]
     best_count = max(counts) if counts else 0
     usable_thresh = max(config.PILLAR_SLICE_MIN_COUNT,
@@ -650,24 +622,24 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
     if flipped_z:
         print(f"      flipped (inverted contrast) z={flipped_z}")
 
-    # Normalised stack of usable slices (for QC, focus stack, evidence check)
+    # Even out the brightness (for check images and signal checks)
     norm_stack = np.stack(
         [normalize_slice(corrected[i], config.PILLAR_BG_PERCENTILE, config.PILLAR_REF_PERCENTILE,
                           config.PILLAR_MIN_SCALE, debris_masks[i]) for i in usable_idx],
         axis=0,
     ).astype(np.float32)
 
-    # Pool blobs from all usable slices, tagged with their z
+    # Collect the pillars from every usable slice
     raw_candidates = []
     for i in usable_idx:
         for b in slice_blobs[i]:
             raw_candidates.append({**b, "z": z_indices[i]})
 
-    # merge near-duplicate detections of the same physical pillar
-    # (typically one per usable slice) BEFORE fitting the lattice
+    # FIT THE GRID
+    # Merge repeat sightings of each pillar first
     merged_candidates = cluster_candidates(raw_candidates, config.PILLAR_MIN_DIAMETER_PX)
 
-    # Initial lattice estimate
+    # First estimate of the grid
     lattice = estimate_lattice([(c["x"], c["y"]) for c in merged_candidates])
     pillars: list[dict] = []
     off_lattice_records: list[dict] = []
@@ -677,7 +649,7 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
     n_inferred = n_off_lattice = 0
 
     if lattice is None:
-        # Too few points: output raw candidates only
+        # Too few pillars for a grid, so save what was found
         print(f"      ! too few raw candidates ({len(merged_candidates)}) to fit a lattice -- "
               f"coords.json has raw candidates only, no grid_mask")
         for c in merged_candidates:
@@ -689,9 +661,7 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
                 "site_type": "detected",
             })
     else:
-        # sanity guard: a corrupted pitch estimate would blow up the
-        # inferred-site index range to millions of cells; bail out
-        # cleanly rather than hang if that ever happens again
+        # A wrong spacing would create millions of sites, so drop the fit
         h, w = ref_shape
         max_cells = 4 * (w / max(lattice["pitch_x"], 1e-6)) * (h / max(lattice["pitch_y"], 1e-6))
         if max_cells > 200_000:
@@ -709,15 +679,13 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
                 })
 
     if lattice is not None:
-        # align the lattice to the majority of the detections before
-        # anything is snapped to it, so outliers do not shift the grid
-        # that then decides what counts as an outlier
+        # Improve the fit before deciding which points are off the grid
         lattice, _, fit_rms = refine_lattice(
             [(c["x"], c["y"]) for c in merged_candidates], lattice,
             config.OFF_LATTICE_FRAC, cfg("LATTICE_REFINE_ITERS", 3),
             cfg("LATTICE_MAX_PITCH_DRIFT", 0.25))
 
-        # Snap candidates; group on-lattice ones by (row, col)
+        # Group the pillars by grid position
         snapped = snap_to_lattice([(c["x"], c["y"]) for c in merged_candidates], lattice,
                                    config.OFF_LATTICE_FRAC)
         on_site: dict[tuple[int, int], list[dict]] = {}
@@ -728,13 +696,13 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
             else:
                 off_site.append({**c, "residual_px": round(s["residual_px"], 2)})
 
-        # Derived sizes: evidence search radius, pillar radius, edge-cut limit
+        # Sizes based on the grid spacing
         avg_pitch = (lattice["pitch_x"] + lattice["pitch_y"]) / 2
         search_r = config.OFF_LATTICE_FRAC * avg_pitch
         radius_px = config.PILLAR_R_FRAC * avg_pitch
         max_cut = float(cfg("PILLAR_EDGE_MAX_CUT_FRAC", 0.5))
 
-        # --- the grid: every cell in the extent, present or not ---
+        # FILL IN EVERY GRID POSITION
         row_min, row_max, col_min, col_max = grid_extent(
             lattice, ref_shape, list(on_site.keys()),
             cfg("GRID_EXTENT", "detections"), int(cfg("GRID_PAD_CELLS", 0)),
@@ -745,28 +713,21 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
         n_clipped = n_dropped_cut = 0
         for row in range(row_min, row_max + 1):
             for col in range(col_min, col_max + 1):
-                # Ideal lattice position of this cell
+                # Ideal grid position of this cell
                 sx = lattice["phase_x"] + col * lattice["pitch_x"]
                 sy = lattice["phase_y"] + row * lattice["pitch_y"]
-                # a site at the image border is kept as long as enough of
-                # the pillar is still in frame; the fraction that is not
-                # is recorded so a downstream stage can weight or drop it
+                # Drop pillars that are mostly outside the image
                 cut = disk_cut_fraction(sx, sy, radius_px, ref_shape)
                 if cut > max_cut:
                     n_dropped_cut += 1
                     continue
                 if cut > 0:
                     n_clipped += 1
-                # row/col re-based to 0 so they index the grid directly
+                # Number rows and columns from 0
                 r0, c0 = row - row_min, col - col_min
                 group = on_site.get((row, col))
                 if group:
-                    # position AND pixel-sampling both come from the same
-                    # (best) observation -- averaging position across the
-                    # group while sampling best_z's own pixels for
-                    # painting would let them drift apart for a
-                    # noisier/edge-clipped site, enough to miss the real
-                    # bright disk in that slice's own data
+                    # Take the position and size from the same (largest) sighting
                     best = max(group, key=lambda c: c["diameter"])
                     pillars.append({
                         "x": round(best["x"], 2), "y": round(best["y"], 2),
@@ -779,8 +740,7 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
                         "site_type": "detected",
                     })
                 else:
-                    # filled unconditionally - the local check is recorded
-                    # for downstream filtering, it is no longer a gate
+                    # No pillar seen: add it as inferred, and record if there was any signal
                     n_inferred += 1
                     pillars.append({
                         "x": round(sx, 2), "y": round(sy, 2),
@@ -794,7 +754,8 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
                         "site_type": "inferred",
                     })
 
-        # --- off-lattice: discarded, not carried as sites ---
+        # OFF THE GRID
+        # Recorded, but not used as sites unless KEEP_OFF_LATTICE is on
         n_off_lattice = len(off_site)
         off_lattice_records = [
             {"x": round(c["x"], 2), "y": round(c["y"], 2),
@@ -803,7 +764,7 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
              "n_slice_detections": c["n_slice_detections"]}
             for c in off_site
         ]
-        # Optionally keep them as sites after all
+        # Keep them as sites, if asked
         if cfg("KEEP_OFF_LATTICE", False):
             for c in off_site:
                 pillars.append({
@@ -817,7 +778,7 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
                     "site_type": "off_lattice",
                 })
 
-        # Grid mask from the ideal positions of all grid sites
+        # Mask with a disk at every grid position
         grid_sites = [
             {"snapped_x": p["grid_x"], "snapped_y": p["grid_y"]}
             for p in pillars if p["site_type"] in ("detected", "inferred")
@@ -827,7 +788,6 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
         n_detected = n_grid - n_inferred
         n_weak = sum(1 for p in pillars
                      if p["site_type"] == "inferred" and not p["has_local_evidence"])
-        # Grid summary for coords.json
         grid_info = {
             "n_rows": n_rows, "n_cols": n_cols,
             "row_min": row_min, "col_min": col_min,
@@ -836,15 +796,13 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
             "n_clipped": n_clipped,
             "n_dropped_over_cut": n_dropped_cut,
             "edge_max_cut_frac": max_cut,
-            # complete = every admissible cell in the box is present;
-            # cells dropped for hanging too far off the frame are counted
-            # separately rather than silently making the grid "incomplete"
+            # True if nothing is missing, not counting dropped edge sites
             "complete": n_grid == n_rows * n_cols - n_dropped_cut,
             "fit_rms_px": None if fit_rms is None or not math.isfinite(fit_rms)
             else round(fit_rms, 2),
         }
 
-        #  console report and sanity warnings 
+        # PRINT A SUMMARY AND WARNINGS
         rms_txt = (f"{fit_rms:.2f}px" if fit_rms is not None and math.isfinite(fit_rms)
                    else "n/a")
         print(f"      lattice pitch=({lattice['pitch_x']:.1f},{lattice['pitch_y']:.1f})px "
@@ -875,18 +833,18 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
 
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    #  write raw mask 
+    # SAVE THE RESULTS
     raw_mask = build_raw_mask(ref_shape, usable_idx, slice_blobs)
     mask_path = out_dir / f"{stack_id}_mask.png"
     Image.fromarray((raw_mask * 255).astype(np.uint8)).save(mask_path)
 
-    #  write grid mask (if a lattice was fitted) 
+    # Grid mask, if a grid was fitted
     grid_mask_path = None
     if grid_mask is not None:
         grid_mask_path = out_dir / f"{stack_id}_grid_mask.png"
         Image.fromarray(grid_mask).save(grid_mask_path)
 
-    #  coords.json: sites, lattice, grid info, slice usage and parameters 
+    # Sites, grid, slices used and settings
     coords = {
         "series": series_name,
         "pillar_folder": str(pillar_dir),
@@ -934,7 +892,7 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
     json_path = out_dir / f"{stack_id}_coords.json"
     json_path.write_text(json.dumps(coords, indent=2))
 
-    # --- optional QC images ---
+    # SAVE THE CHECK IMAGES
     if config.WRITE_PILLAR_QC_OVERLAY:
         write_qc_overlay(norm_stack, pillars, out_dir / f"{stack_id}_qc.png",
                           discarded=off_lattice_records)
@@ -945,15 +903,15 @@ def process_stack(stack_id: str, slice_paths: list[tuple[int, Path]], out_dir: P
         focus_stack = build_focus_stack(norm_stack, usable_z, pillars, default_r)
         save_scaled(focus_stack, out_dir / f"{stack_id}_focus_stack.png")
 
-    # Number of grid sites (or raw candidates if no lattice)
     n_grid_sites = (sum(1 for p in pillars if p["site_type"] in ("detected", "inferred"))
                     if lattice is not None else len(pillars))
     return mask_path, json_path, grid_mask_path, n_grid_sites
 
 
 def process_pillar_folder(pillar_dir: Path, root_dir: Path) -> dict[str, int]:
-    """Process every stack in one pillar folder; return {stack_id: n_sites}."""
-    # Series name = parent folder path relative to root
+    """Process every stack in one pillar folder.
+    Returns the number of sites found in each stack."""
+    # The series name is the folder path below the root
     try:
         series_name = pillar_dir.parent.relative_to(root_dir).as_posix()
     except ValueError:
@@ -968,7 +926,6 @@ def process_pillar_folder(pillar_dir: Path, root_dir: Path) -> dict[str, int]:
         print("    No z-stacks found.")
         return {}
 
-    # Outputs go to PILLAR_DETECT_DIR/<series>
     out_dir = Path(config.PILLAR_DETECT_DIR) / series_name
     results = {}
     for stack_id, slice_paths in stacks.items():
@@ -983,7 +940,7 @@ def process_pillar_folder(pillar_dir: Path, root_dir: Path) -> dict[str, int]:
 
 
 def main():
-    # Find every pillar folder under ROOT_DIR
+    """Find every pillar folder under ROOT_DIR and process it."""
     root_dir = Path(config.ROOT_DIR)
     print(f"Scanning {root_dir} for '{config.PILLAR_DIRNAME}' folders...")
     pillar_dirs = find_pillar_folders(root_dir)
@@ -995,13 +952,11 @@ def main():
     start = time.time()
     per_stack_counts: dict[str, int] = {}
 
-    # Process each folder, collecting site counts per stack
     for pillar_dir in pillar_dirs:
         print(f"\n--- {pillar_dir.relative_to(root_dir)} ---")
         for stack_id, n_grid_sites in process_pillar_folder(pillar_dir, root_dir).items():
             per_stack_counts[f"{pillar_dir}::{stack_id}"] = n_grid_sites
 
-    # Final summary
     elapsed = time.time() - start
     print(f"\n{'=' * 50}")
     print("PILLAR DETECTION COMPLETE")

@@ -1,11 +1,22 @@
-"""
-Stage 4: score every pillar on every slice, then score a per-site projection (MIP) of the slices that showed signal, and
-count.
+"""STAGE 4B: SCORE WITH A COMBINED PICTURE (MIP)
 
+Scores every pillar on every slice, as 4 SCORE does. It then combines the
+slices where a pillar showed wrapping into one picture (a maximum intensity
+projection, or MIP) and scores that too. This helps when a ring is tilted and
+no single slice shows all of it.
 
-Default rule agg_maxmip = max(per-slice max, MIP class). 
-The MIP is dulled back to single-slice intensity (default: histogram match) so brightness alone can't inflate it. 
-Outputs as the standard scorer, plus MIP columns and qc/mips/ comparisons.
+The default rule, "maxmip", takes the higher of the best slice and the MIP.
+The MIP is toned down first, so it does not score higher just by being
+brighter.
+
+Saves in the output folder:
+  directory_summary.csv     main results, one row per series plus a total
+  per_series_counts.csv     the same in more detail
+  per_stack_counts.csv      counts on each slice
+  per_pillar/, per_slice/   score of every pillar, overall and on each slice
+  sites/                    every site
+  qc/                       images with a coloured ring round each pillar
+  qc/mips/                  pillars whose score was raised by the MIP
 """
 
 from __future__ import annotations
@@ -27,21 +38,25 @@ from wrap_common import (
     site_table_rows, write_csv,
 )
 
+
+# SETTINGS
+
 NUM_LABELS = config.NUM_LABELS
 CLASS_NAMES = config.CLASS_NAMES
-# Aggregation rules available on the command line
+# Rules for combining slices into one score
 AGG_RULES = ["max", "maxmip", "consec2", "consec3", "meanprob", "q90"]
-# Ring colour per predicted class in the QC overlay
+# Ring colour for each class
 CLASS_COLOURS = {0: (90, 90, 90), 1: (60, 140, 255),
                  2: (255, 190, 40), 3: (60, 220, 90)}
-MIP_PROJ = ["max", "topk"]                     # projection methods
-MIP_DULL = ["match", "gamma", "scale", "none"]  # intensity-dulling methods
+MIP_PROJ = ["max", "topk"]                     # ways to combine the slices
+MIP_DULL = ["match", "gamma", "scale", "none"]  # ways to tone the MIP down
 
-# Aggregation rules
+
+# COMBINING SLICES INTO ONE SCORE
 
 def _consec(preds: np.ndarray, k: int) -> int:
-    """Highest class held for k consecutive slices."""
-    # Try classes from highest down; return the first sustained for k slices
+    """Highest class reached on k slices in a row."""
+    # Try the highest class first
     for c in range(NUM_LABELS - 1, 0, -1):
         run = 0
         for p in preds:
@@ -51,7 +66,7 @@ def _consec(preds: np.ndarray, k: int) -> int:
     return 0
 
 
-# maxmip is not in here: it needs the MIP pass and is folded in afterwards.
+# maxmip is added later, because it needs the MIP scores
 AGG_FUNCS = {
     "max":      lambda pr, pb: int(pr.max()),                       # best slice
     "consec2":  lambda pr, pb: _consec(pr, 2),                      # held 2 slices
@@ -62,25 +77,25 @@ AGG_FUNCS = {
 
 
 def counts_of(classes) -> dict[int, int]:
-    """Number of sites in each class (zeros included)."""
+    """Count how many pillars are in each class."""
     c = Counter(int(v) for v in classes)
     return {k: c.get(k, 0) for k in range(NUM_LABELS)}
 
-# Projection and dulling  (MIP path only - per-slice scoring is untouched)
 
+# MAKING THE MIP
 
 def _vmax(ref, st: np.ndarray) -> float:
-    """Full-scale value for the crop dtype."""
+    """Largest possible pixel value for this type of image."""
     a = np.asarray(ref)
-    # Integer images: dtype maximum (e.g. 255)
+    # Whole-number images, for example 255 for 8-bit
     if np.issubdtype(a.dtype, np.integer):
         return float(np.iinfo(a.dtype).max)
-    # Float images: guess 0-1 or 0-255 from the data
+    # Decimal images: 0 to 1 or 0 to 255, judged from the data
     return 1.0 if float(st.max()) <= 1.0 else 255.0
 
 
 def _as_like(ref, arr: np.ndarray):
-    """Rebuild arr in the container and dtype build_crop handed us."""
+    """Convert an array back to the same image type as the original crop."""
     a = np.asarray(ref)
     # Round and clip back into integer range if needed
     if np.issubdtype(a.dtype, np.integer):
@@ -88,26 +103,25 @@ def _as_like(ref, arr: np.ndarray):
         arr = np.clip(np.rint(arr), info.min, info.max).astype(a.dtype)
     else:
         arr = arr.astype(a.dtype)
-    # Return a PIL image if that's what came in
     if isinstance(ref, Image.Image):
         return Image.fromarray(arr, mode=ref.mode)
     return arr
 
 
 def _match_1(m: np.ndarray, st: np.ndarray) -> np.ndarray:
-    """Histogram-match m to the average single-slice histogram of st:
-    which pixels are bright is kept, how bright they are is not."""
-    # Reference: sorted pixel values of each slice, averaged across slices
+    """Give the MIP the brightness spread of an average single slice.
+    The bright areas stay in the same places."""
+    # Average brightness spread of the slices
     ref = np.sort(st.reshape(len(st), -1), axis=1).mean(axis=0)
     flat = m.ravel()
     out = np.empty_like(flat, dtype=np.float32)
-    # Give the k-th darkest MIP pixel the k-th reference value
+    # Darkest MIP pixel gets the darkest value, and so on
     out[np.argsort(flat, kind="stable")] = ref
     return out.reshape(m.shape)
 
 
 def match_to_slices(m: np.ndarray, st: np.ndarray) -> np.ndarray:
-    """Histogram-match, channel by channel for colour images."""
+    """Match the brightness of the MIP to the slices, one channel at a time."""
     if m.ndim == 3:                                   # per channel
         out = np.empty_like(m, dtype=np.float32)
         for ch in range(m.shape[2]):
@@ -117,19 +131,18 @@ def match_to_slices(m: np.ndarray, st: np.ndarray) -> np.ndarray:
 
 
 def project_crops(crops, proj="max", dull="match", gamma=1.6, scale=0.7, topk=2):
-    """Project aligned crops of one site (same x,y on different slices) to a
-    single dulled crop."""
-    # Stack crops: (n_slices, H, W[, C])
+    """Combine crops of one pillar from several slices into one picture,
+    then tone its brightness down."""
     st = np.stack([np.asarray(c).astype(np.float32) for c in crops])
 
-    # Projection: mean of top-k brightest values, or plain maximum
+    # Average the k brightest values, or take the maximum
     if proj == "topk" and len(st) > 1:
         k = min(max(int(topk), 1), len(st))
         m = np.sort(st, axis=0)[-k:].mean(axis=0)
     else:
         m = st.max(axis=0)
 
-    # Dulling: bring intensities back towards single-slice levels
+    # Tone the brightness down
     if dull == "match" and len(st) > 1:
         m = match_to_slices(m, st)
     elif dull == "gamma":
@@ -138,18 +151,16 @@ def project_crops(crops, proj="max", dull="match", gamma=1.6, scale=0.7, topk=2)
     elif dull == "scale":
         m = m * float(scale)
 
-    # Same type/dtype as the input crops
     return _as_like(crops[0], m)
 
 
 def normalise_stack(raws, p_lo=1.0, p_hi=99.5, step=4) -> list:
-    """8-bit stack normalised against shared percentiles, not per slice."""
-    # Subsample every step-th pixel of every slice to estimate percentiles
+    """Convert a stack to 8-bit using the same contrast for every slice."""
+    # Use some of the pixels to choose the contrast
     sample = np.concatenate([np.asarray(r)[::step, ::step].ravel() for r in raws])
     lo, hi = np.percentile(sample.astype(np.float32), [p_lo, p_hi])
     if hi <= lo:
         hi = lo + 1.0
-    # Apply the same stretch to every slice
     out = []
     for r in raws:
         a = (np.asarray(r).astype(np.float32) - lo) / (hi - lo)
@@ -157,11 +168,11 @@ def normalise_stack(raws, p_lo=1.0, p_hi=99.5, step=4) -> list:
     return out
 
 
-# Inference
+# SCORING
 
 @torch.no_grad()
 def score_crops(model, processor, crops, device) -> np.ndarray:
-    """(len(crops), 4) probability array for a batch of ready-made crops."""
+    """Score a batch of crops. Returns the probability of each class."""
     enc = processor(images=crops, return_tensors="pt").to(device)
     logits = model(**enc).logits
     return torch.softmax(logits, -1).float().cpu().numpy()
@@ -169,9 +180,9 @@ def score_crops(model, processor, crops, device) -> np.ndarray:
 
 @torch.no_grad()
 def score_field(model, processor, field8, all_xy, pitch, geo, device, batch_size):
-    """(n_sites, 4) probability array for one slice."""
+    """Score every pillar on one slice.
+    Returns the probability of each class for each pillar."""
     out = np.zeros((len(all_xy), NUM_LABELS), dtype=np.float32)
-    # Build and score crops in batches
     for start in range(0, len(all_xy), batch_size):
         idxs = range(start, min(start + batch_size, len(all_xy)))
         crops = [build_crop(field8, all_xy, i, pitch, **geo) for i in idxs]
@@ -180,16 +191,16 @@ def score_field(model, processor, field8, all_xy, pitch, geo, device, batch_size
 
 
 def save_mip_qc(path: Path, ref, mip) -> None:
-    """best single slice | projection, side by side."""
+    """Save the best single slice and the MIP side by side."""
     def rgb8(x):
-        # Convert any crop to an 8-bit RGB array
+        """Convert any crop to an 8-bit colour image."""
         a = np.asarray(x)
         if np.issubdtype(a.dtype, np.floating):
             a = a * 255.0 if a.max() <= 1.0 else a
         a = np.clip(a, 0, 255).astype(np.uint8)
         return np.stack([a] * 3, -1) if a.ndim == 2 else a[..., :3]
 
-    # Concatenate with a 4-px white gap between them
+    # Put them side by side with a white gap
     a, b = rgb8(ref), rgb8(mip)
     gap = np.full((a.shape[0], 4, 3), 255, dtype=np.uint8)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -200,13 +211,11 @@ def save_mip_qc(path: Path, ref, mip) -> None:
 def score_site_mips(model, processor, fields, preds, all_xy, pitch, geo,
                     device, batch_size, proj="max", dull="match", gamma=1.6,
                     scale=0.7, topk=2, qc_dir: Path | None = None, qc_limit=0):
-    """Project and score one crop per site, over the slices where that site
-    scored > 0. Sites with no such slice stay class 0 with n_used = 0.
-
-    Returns (probs (n_sites, 4), n_used (n_sites,)).
-    """
+    """Make and score one MIP per pillar, from the slices that scored above 0.
+    Pillars with no such slice stay at class 0.
+    Returns (class probabilities, number of slices used) for each pillar."""
     n_sites = len(all_xy)
-    # Default: every site certain class 0
+    # Every pillar starts as class 0
     probs = np.zeros((n_sites, NUM_LABELS), dtype=np.float32)
     probs[:, 0] = 1.0
     n_used = np.zeros(n_sites, dtype=int)
@@ -215,7 +224,7 @@ def score_site_mips(model, processor, fields, preds, all_xy, pitch, geo,
     n_qc = 0                      # QC images saved so far
 
     def flush() -> None:
-        """Score all pending MIP crops in one batch."""
+        """Score the MIPs waiting in the queue."""
         nonlocal n_qc
         if not pend:
             return
@@ -223,7 +232,7 @@ def score_site_mips(model, processor, fields, preds, all_xy, pitch, geo,
         for k, (sid, mip, ref, smax) in enumerate(pend):
             probs[sid] = p[k]
             cls = int(p[k].argmax())
-            # Save a QC comparison when the MIP raised the class
+            # Save a picture if the MIP raised the score
             if qc_dir is not None and n_qc < qc_limit and cls > smax:
                 save_mip_qc(qc_dir / f"site{sid:04d}_slice{smax}_mip{cls}.png",
                             ref, mip)
@@ -231,14 +240,13 @@ def score_site_mips(model, processor, fields, preds, all_xy, pitch, geo,
         pend.clear()
 
     for sid in range(n_sites):
-        # Slices where this site scored non-zero
+        # Slices where this pillar scored above 0
         keep = np.nonzero(preds[:, sid] > 0)[0]
         n_used[sid] = len(keep)
         if len(keep) == 0:
             continue
-        # Crop this site on each kept slice
         crops = [build_crop(fields[n], all_xy, sid, pitch, **geo) for n in keep]
-        # Queue: MIP crop, the best single-slice crop, and its class
+        # Queue the MIP with the best single slice and its class
         pend.append((
             sid,
             project_crops(crops, proj=proj, dull=dull, gamma=gamma,
@@ -246,7 +254,7 @@ def score_site_mips(model, processor, fields, preds, all_xy, pitch, geo,
             crops[int(np.argmax(preds[keep, sid]))],
             int(preds[keep, sid].max()),
         ))
-        # Score once a full batch has accumulated
+        # Score once there is a full batch
         if len(pend) >= batch_size:
             flush()
         print(f"    MIP {sid + 1}/{n_sites}", end="\r")
@@ -256,7 +264,8 @@ def score_site_mips(model, processor, fields, preds, all_xy, pitch, geo,
 
 
 def qc_overlay(field8, table, classes, path: Path, pitch: float) -> None:
-    """Field image with a coloured ring on each site, sized to the pillar."""
+    """Save the image with a ring round each pillar, coloured by its score.
+    Thick rings are inferred or off the grid."""
     img = Image.merge("RGB", [Image.fromarray(field8)] * 3)
     draw = ImageDraw.Draw(img)
     r = max(4.0, pitch * config.PILLAR_R_FRAC * 1.35)
@@ -268,14 +277,15 @@ def qc_overlay(field8, table, classes, path: Path, pitch: float) -> None:
     img.save(path)
 
 
+# MAIN
+
 def main() -> None:
-    # --- command-line options ---
+    """Score every series, run the MIP pass and save the results."""
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", type=Path, default=config.ROOT_DIR)
     p.add_argument("--model", type=Path, default=config.MODEL_DIR)
     p.add_argument("--out", type=Path, default=config.RESULTS_DIR)
-    # maxmip, not config.AGG_RULE: the MIP-augmented max is the headline rule
-    # now. Pass --agg max (or the config value) to get the old behaviour.
+    # Uses maxmip by default, not AGG_RULE from config.py
     p.add_argument("--agg", default="maxmip", choices=AGG_RULES)
     p.add_argument("--no-mip", action="store_true",
                    help="skip the per-site MIP pass; agg_maxmip becomes agg_max")
@@ -303,7 +313,7 @@ def main() -> None:
     if args.no_mip and args.agg == "maxmip":
         print("! --no-mip with --agg maxmip: counts will be identical to max.")
 
-    # Crop geometry saved with the model (fallback: config)
+    # Use the crop settings the model was trained with
     pre_path = args.model / "preproc.json"
     if pre_path.exists():
         pre = json.loads(pre_path.read_text())
@@ -314,19 +324,17 @@ def main() -> None:
         print("! No preproc.json with the model - using config defaults. If the "
               "crops were made with different settings, scores will be wrong.")
 
-    # Split into build_crop kwargs and z-smoothing
     geo = {k: pre[k] for k in
            ("context_pitches", "out_size", "pillar_r_frac", "slide_at_edges")
            if k in pre}
     z_smooth = pre.get("z_smooth", config.Z_SMOOTH)
 
-    # z-range: config default, overridden by "--z-range lo:hi"
+    # Slice range from config.py, unless --z-range is given
     z_range = config.Z_RANGE
     if args.z_range:
         lo, hi = args.z_range.split(":")
         z_range = (int(lo), int(hi))
 
-    # Report device and MIP settings
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}   Model: {args.model}   Aggregation: {args.agg}")
     if args.no_mip:
@@ -339,7 +347,7 @@ def main() -> None:
               f"{f'(s={args.mip_scale})' if args.mip_dull == 'scale' else ''}  "
               f"global_norm={args.mip_global_norm}")
 
-    # Load trained model in eval mode
+    # LOAD THE MODEL
     processor = AutoImageProcessor.from_pretrained(args.model)
     model = AutoModelForImageClassification.from_pretrained(args.model).to(device).eval()
 
@@ -347,7 +355,8 @@ def main() -> None:
     series_rows: list[dict] = []  # one row per series/stack
 
     for series in discover_series(args.root):
-        # Load slices and build this stack's site registry
+        # Load the slices and sites.
+        # Uses every slice in the mbp folder, so keep one stack per folder.
         refs = list_slices(series.mbp_dir)
         shape = image_shape(refs)
         table = build_site_table(series.coords(), shape)
@@ -358,20 +367,20 @@ def main() -> None:
 
         all_xy = table.xy
         pitch = table.lattice.pitch
-        # probs[slice, site, class]
+        # Probabilities, indexed by slice, site and class
         probs = np.zeros((len(sel_z), len(table), NUM_LABELS), dtype=np.float32)
         last_field = None
-        # kept only when the MIP pass needs to revisit slices
+        # Only filled if the MIP pass needs the slices again
         fields: list = [None] * len(sel_z)
         raws: list = [None] * len(sel_z)
 
-        # Score every site on every selected slice
+        # SCORE EVERY SLICE
         for n, zi in enumerate(sel_z):
             raw = load_slice_smoothed(refs, zi, z_smooth)
             field8 = normalise(raw)
             probs[n] = score_field(model, processor, field8, all_xy, pitch,
                                    geo, device, args.batch_size)
-            # Keep raw or normalised slice for the MIP pass
+            # Keep the slice for the MIP pass
             if not args.no_mip:
                 if args.mip_global_norm:
                     raws[n] = raw
@@ -381,18 +390,18 @@ def main() -> None:
             print(f"    z={zi:>3}  ({n + 1}/{len(sel_z)})", end="\r")
         print(" " * 40, end="\r")
 
-        # Most likely class per slice per site
+        # Most likely class for each pillar on each slice
         preds = probs.argmax(axis=2)
         src = [s.source for s in table.sites]
 
-        # --- per-site MIP over the slices that scored non-zero ---
+        # SCORE THE MIPS
         if args.no_mip:
-            # Placeholder: everything class 0, no slices used
+            # No MIP pass, so give every pillar class 0
             mip_probs = np.zeros((len(table), NUM_LABELS), dtype=np.float32)
             mip_probs[:, 0] = 1.0
             n_mip = np.zeros(len(table), dtype=int)
         else:
-            # Optionally renormalise the whole sub-stack together first
+            # Use the same contrast for every slice, if asked
             if args.mip_global_norm:
                 fields = normalise_stack(raws)
                 raws = []
@@ -405,7 +414,7 @@ def main() -> None:
         fields, raws = [], []                          # release the stack
         mip_pred = mip_probs.argmax(axis=1).astype(int)
 
-        #  per-slice detail 
+        # SAVE THE SCORES FOR EACH SLICE
         write_csv(args.out / "per_slice" / f"{series.name}.csv", [
             {"site_id": sid, "source": src[sid], "slice_idx": zi,
              "slice_key": refs[zi].key, "pred": int(preds[n, sid]),
@@ -413,7 +422,7 @@ def main() -> None:
             for n, zi in enumerate(sel_z) for sid in range(len(table))
         ])
 
-        # Class counts per slice, for both denominators
+        # Count the classes on each slice, for detected sites and for all sites
         det = table.detected_mask
         for n, zi in enumerate(sel_z):
             c_all = counts_of(preds[n])
@@ -424,15 +433,16 @@ def main() -> None:
                 **{f"all_class_{k}": c_all[k] for k in range(NUM_LABELS)},
             })
 
-        # aggregate over z, every rule 
+        # COMBINE THE SLICES
+        # Work out every rule
         agg = {rule: np.array([fn(preds[:, s], probs[:, s, :])
                                for s in range(len(table))], dtype=int)
                for rule, fn in AGG_FUNCS.items()}
-        # the MIP only ever raises a pillar, and only if it beats the max
+        # The MIP can raise a score but never lower it
         agg["maxmip"] = np.maximum(agg["max"], mip_pred).astype(int)
         upgraded = mip_pred > agg["max"]
 
-        # One row per pillar: every rule plus MIP details
+        # One row per pillar, with the score under every rule and the MIP result
         write_csv(args.out / "per_pillar" / f"{series.name}.csv", [
             {"site_id": s.site_id, "x": s.x, "y": s.y, "source": s.source,
              "grid_i": s.grid_i, "grid_j": s.grid_j, "n_slices": len(sel_z),
@@ -445,18 +455,18 @@ def main() -> None:
             for s in table.sites
         ])
 
-        # QC overlay coloured by the chosen rule
+        # Save the check image
         if config.WRITE_QC_OVERLAY and last_field is not None:
             qc_overlay(last_field, table, agg[args.agg],
                        args.out / "qc" / f"{series.name}.png", pitch)
 
-        # Headline counts under the chosen rule and denominator
+        # COUNT THE PILLARS IN EACH CLASS
         c_det = counts_of(agg[args.agg][det])
         c_all = counts_of(agg[args.agg])
         n_det, n_all = int(det.sum()), len(table)
         base = c_det if args.denominator == "detected" else c_all
         n_base = n_det if args.denominator == "detected" else n_all
-        # Mask of sites included in the chosen denominator
+        # Sites included in the main counts
         keep = det if args.denominator == "detected" else np.ones(n_all, bool)
 
         row = {
@@ -483,7 +493,6 @@ def main() -> None:
             **{f"det_class_{k}": c_det[k] for k in range(NUM_LABELS)},
             **{f"all_class_{k}": c_all[k] for k in range(NUM_LABELS)},
         }
-        # Add counts under every other rule for comparison
         for rule in AGG_RULES:
             if rule != args.agg:
                 c = counts_of(agg[rule][keep])
@@ -493,7 +502,7 @@ def main() -> None:
         print(f"  [{args.agg}, {args.denominator}] " +
               "  ".join(f"{CLASS_NAMES[k]}={base[k]}" for k in range(NUM_LABELS)))
 
-        # Report how much the MIP changed; warn if it drives >10% of pillars
+        # Warn if the MIP raised more than 10% of pillars
         if not args.no_mip:
             n_up = int(upgraded[keep].sum())
             print(f"  MIP: {int((n_mip[keep] > 0).sum())} pillars projected, "
@@ -503,18 +512,18 @@ def main() -> None:
                       f"the pillars - check qc/mips/{series.name}/ before trusting "
                       f"the headline count")
 
-        # Warn if the chosen rule and consec2 disagree on >10% of pillars
+        # Warn if consec2 gives a different score for more than 10% of pillars
         c2 = counts_of(agg["consec2"][keep])
         drift = sum(abs(base[k] - c2[k]) for k in range(NUM_LABELS)) / 2
         if args.agg in ("max", "maxmip") and drift > 0.1 * max(n_base, 1):
             print(f"  ! {args.agg} and consec2 disagree on ~{int(drift)} pillars "
                   f"({100 * drift / n_base:.0f}%) - likely single-slice misfires")
 
-    # Write per-slice and per-series tables
+    # SAVE THE TABLES
     write_csv(args.out / "per_stack_counts.csv", stack_rows)
     write_csv(args.out / "per_series_counts.csv", series_rows)
 
-    # TOTAL row summed over all series 
+    # TOTAL OVER ALL SERIES
     total = {"series": "TOTAL", "agg_rule": args.agg,
              "denominator": args.denominator,
              "mip_proj": "off" if args.no_mip else args.mip_proj,
@@ -530,7 +539,7 @@ def main() -> None:
         total[f"pct_class_{k}"] = round(
             100 * total[f"class_{k}_{CLASS_NAMES[k]}"] / max(n_base, 1), 2)
 
-    # Compact summary: selected columns, one row per series + TOTAL
+    # Main results table
     cols = (["series", "n_detected", "n_inferred", "n_off_lattice", "n_all_sites",
              "n_slices", "agg_rule", "denominator", "mip_proj", "mip_dull",
              "n_mip_scored", "n_mip_upgraded"] +
@@ -540,7 +549,7 @@ def main() -> None:
               [{k: r.get(k, "") for k in cols} for r in series_rows] +
               [{k: total.get(k, "") for k in cols}])
 
-    # Console table of the same
+    # Print the same table
     print(f"\n{'series':<30}{'sites':>7}" +
           "".join(f"{CLASS_NAMES[k]:>14}" for k in range(NUM_LABELS)) +
           f"{'mip_up':>9}")

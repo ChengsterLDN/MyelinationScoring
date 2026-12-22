@@ -1,3 +1,12 @@
+"""LIF EXTRACTION
+
+Unpacks Leica .lif files into PNG images, one per slice and channel. Asks which
+channel is nuclei, mbp or pillar the first time it meets each channel setup.
+
+Saves in the current folder:
+  <file>_extracted_pngs/<series>/<channel>/<series>_c<n>_<colour>_z<n>_t<n>.png
+"""
+
 import sys
 import os
 import glob
@@ -10,46 +19,35 @@ from matplotlib import pyplot
 import matplotlib.colors as mcolors
 import re
 
-# Semantic roles we need assigned to channels. "skip" means "don't extract this channel".
+# What a channel can be ("skip" = do not extract)
 CHANNEL_ROLES = ["nuclei", "mbp", "pillar", "skip"]
 
 
 class LIFProcessor:
-    """Class to process LIF files and extract images as PNGs"""
+    """Unpacks LIF files and keeps track of the channel choices."""
 
     def __init__(self):
-        # Fallback only, used to pre-fill the confirmation dialog's first guess.
-        # This is NEVER used to silently label data - see resolve_channel_mapping().
+        """Set the suggested channel order and the image colours."""
+        # Suggested answer for the dialog; the user always confirms it
         self.default_channel_guess = {0: "nuclei", 1: "mbp", 2: "pillar"}
         self.yellow_cmap = mcolors.LinearSegmentedColormap.from_list('yellow_cmap', ['black', 'yellow'])
         self.cyan_cmap = mcolors.LinearSegmentedColormap.from_list('cyan_cmap', ['black', 'cyan'])
-        # Cache of confirmed mappings, keyed by a "channel signature" (LUT names etc.)
-        # so the user is only asked once per distinct acquisition setup, not once per series.
+        # Choices already made, so each channel setup is only asked about once
         self.confirmed_mappings = {}
-        self._tk_root = None  # lazily-created hidden root used to host dialogs
-    
+        self._tk_root = None  # hidden window that the dialogs need
+
     def clean_filename(self, filename):
-        """Clean filename by removing or replacing invalid characters"""
-        # Remove trailing spaces
+        """Replace characters that are not allowed in filenames."""
         filename = filename.strip()
-        # Replace invalid characters with underscores
         filename = re.sub(r'[<>:"/\\|?*]', '_', filename)
-        # Replace multiple spaces with single space
         filename = re.sub(r'\s+', ' ', filename)
         return filename
-    
-    # ------------------------------------------------------------------
-    # Channel identification: extract metadata hints + confirm with user
-    # ------------------------------------------------------------------
+
+    # CHOOSING THE CHANNELS
 
     def _collect_xml_image_elements(self, tree, return_list=None):
-        """
-        Walk the LIF XML tree in exactly the same order readlif uses internally
-        (see LifFile._recursive_image_find) so that return_list[i] is the raw
-        <Element> for lif_file.image_list[i] / the i-th image from get_iter_image().
-        We do this ourselves (rather than touching readlif internals) so we can
-        read metadata readlif doesn't expose, like per-channel LUTName/dye info.
-        """
+        """List the image entries in the file's metadata.
+        The order must match readlif, so entry i describes image i."""
         if return_list is None:
             return_list = []
 
@@ -69,12 +67,8 @@ class LIFProcessor:
         return return_list
 
     def get_channel_hints(self, lif_file, img_index):
-        """
-        Return a list of hint strings, one per channel, e.g. ['Blue', 'Green', 'Gray'].
-        These come straight from the Leica-assigned LUTName / measured-quantity metadata
-        and are a HINT for the user to check against, not a label we trust blindly -
-        the same LUT color can be reused for different stains across labs/protocols.
-        """
+        """Read the colour and dye name of each channel from the metadata.
+        These are only hints, because labs use the colours differently."""
         try:
             xml_elements = self._collect_xml_image_elements(lif_file.xml_root)
             item = xml_elements[img_index]
@@ -93,7 +87,7 @@ class LIFProcessor:
             return []
 
     def _make_preview_thumbnail(self, lif_image, channel, size=110):
-        """Grab a representative frame for a channel and return it as a small PIL image."""
+        """Make a small preview of one channel from the middle slice."""
         try:
             z_mid = (lif_image.dims.z if hasattr(lif_image.dims, 'z') else 1) // 2
             pil_frame = lif_image.get_frame(t=0, z=z_mid, c=channel)
@@ -106,17 +100,15 @@ class LIFProcessor:
             return Image.new("L", (size, size), color=40)
 
     def _get_root(self):
+        """Create the hidden main window that the dialogs need."""
         if self._tk_root is None:
             self._tk_root = tk.Tk()
             self._tk_root.withdraw()
         return self._tk_root
 
     def confirm_channel_mapping(self, series_name, n_channels, hints, lif_image):
-        """
-        Show a dialog with a thumbnail + metadata hint per channel and let the user
-        assign each one to nuclei/mbp/pillar/skip. Returns {channel_index: role}.
-        This is the step that actually guarantees correctness instead of assuming order.
-        """
+        """Show a preview of each channel and ask the user what it is.
+        Returns the choice for each channel."""
         root = self._get_root()
         dialog = tk.Toplevel(root)
         dialog.title(f"Confirm channel assignment - {series_name}")
@@ -155,6 +147,7 @@ class LIFProcessor:
             ttk.OptionMenu(col_frame, var, guess, *CHANNEL_ROLES).pack()
 
         def on_confirm():
+            """Store the choices and close the window."""
             for c, var in enumerate(role_vars):
                 result[c] = var.get()
             dialog.destroy()
@@ -168,14 +161,10 @@ class LIFProcessor:
         return result
 
     def resolve_channel_mapping(self, lif_file, img_index, series_name, lif_image):
-        """
-        Return {channel_index: role} for this image, asking the user to confirm
-        whenever we encounter a channel setup (LUT signature) we haven't seen yet
-        in this run. Same signature -> reuse the previously confirmed mapping.
-        """
+        """Return what each channel is, asking only once for each channel setup."""
         n_channels = lif_image.channels
         hints = self.get_channel_hints(lif_file, img_index)
-        # Pad hints if metadata was missing/short so signature stays well-defined
+        # Fill in any missing hints
         hints = (hints + ["unknown"] * n_channels)[:n_channels]
         signature = tuple(hints)
 
@@ -189,20 +178,20 @@ class LIFProcessor:
         return mapping
 
     def browse_lif_file(self):
-        """Open file dialog to browse for LIF files"""
+        """Ask the user to choose one or more LIF files."""
         root = tk.Tk()
         root.withdraw()  # Hide the main window
-        
+
         file_paths = filedialog.askopenfilenames(
             title="Select LIF file(s)",
             filetypes=[("LIF files", "*.lif"), ("All files", "*.*")]
         )
-        
+
         root.destroy()
         return file_paths
-    
+
     def process_lif_file(self, lif_file_path):
-        """Process a single LIF file"""
+        """Unpack one LIF file. Returns True if it worked."""
         try:
             print(f"Processing {os.path.basename(lif_file_path)}")
             lif_file = LifFile(lif_file_path)
@@ -221,13 +210,12 @@ class LIFProcessor:
                 dims = lif_image.dims
                 print(f"  Dimensions: {dims}")
                 print(f"  Channels: {lif_image.channels}")
-                
+
                 # Create series folder first, then channel subfolders within it
                 series_dir = os.path.join(output_dir, series_name)
                 os.makedirs(series_dir, exist_ok=True)
 
-                # Ask the user (once per distinct channel setup) which physical
-                # channel is nuclei/mbp/pillar, instead of assuming c=0/1/2.
+                # Ask what each channel is
                 channel_role = self.resolve_channel_mapping(lif_file, img_index, series_name, lif_image)
                 print(f"  Confirmed channel mapping: {channel_role}")
 
@@ -246,9 +234,7 @@ class LIFProcessor:
                         print(f"  Channel {channel} not available (only {lif_image.channels} channels)")
                         continue
 
-                    # The "trim first/last z-slice" behaviour belongs to the mbp
-                    # ROLE, not to a hard-coded channel index - so it follows
-                    # wherever the user says mbp actually is.
+                    # The mbp channel leaves out its first and last slice
                     if role == "mbp":
                         z_total = dims.z if hasattr(dims, 'z') else 1
                         z_used = z_total - 2 if z_total > 2 else z_total
@@ -271,8 +257,7 @@ class LIFProcessor:
                                 else:
                                     normalized_image = np_image
 
-                                # Colour convention (yellow for pillar, cyan otherwise)
-                                # also now follows the confirmed role.
+                                # Yellow for pillars, cyan for the rest
                                 if role == "pillar":
                                     colored_image = self.yellow_cmap(normalized_image)
                                     channel_name = "yellow"
@@ -283,7 +268,6 @@ class LIFProcessor:
                                 rgb_image = (colored_image[:, :, :3] * 255).astype(np.uint8)
                                 img = Image.fromarray(rgb_image, 'RGB')
 
-                                # Determine channel directory with series subfolder and filename
                                 channel_dir = os.path.join(output_dir, series_name, role)
                                 filename = f'{series_name}_c{channel}_{channel_name}_z{z}_t{t}.png'
                                 filename = self.clean_filename(filename)
@@ -294,42 +278,42 @@ class LIFProcessor:
 
                             except Exception as e:
                                 print(f"    Error processing frame: {e}")
-            
+
             print(f"Finished processing {os.path.basename(lif_file_path)}")
             return True
-            
+
         except Exception as e:
             print(f"Error processing {lif_file_path}: {e}")
             return False
 
     def main(self):
-        """Main function - handles file selection and processing"""
+        """Choose the files, then unpack each one."""
         print("LIF to PNG Extractor")
         print("=" * 50)
 
-        # Browse for LIF files
         lif_files = self.browse_lif_file()
-        
+
         if not lif_files:
             print("No files selected!")
             input("Press Enter to exit...")
             return
-        
+
         print(f"Selected {len(lif_files)} LIF file(s):")
         for lif_file in lif_files:
             print(f"  - {os.path.basename(lif_file)}")
-        
+
         print("\nStarting processing...")
         for lif_file in lif_files:
             if lif_file.lower().endswith('.lif'):
                 self.process_lif_file(lif_file)
             else:
                 print(f"Skipping non-LIF file: {os.path.basename(lif_file)}")
-        
+
         print("\nProcessing complete!")
         if self._tk_root is not None:
             self._tk_root.destroy()
         input("Press Enter to exit...")
+
 
 if __name__ == "__main__":
     processor = LIFProcessor()
